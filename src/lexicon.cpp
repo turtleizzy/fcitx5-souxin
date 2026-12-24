@@ -10,8 +10,10 @@
 #include <fcitx-utils/fdstreambuf.h>
 #include <fcitx-utils/log.h>
 #include <fcitx-utils/standardpaths.h>
+#include <fcitx-utils/utf8.h>
 #include <libime/core/userlanguagemodel.h>
 #include <libime/pinyin/pinyindictionary.h>
+#include <libime/pinyin/pinyinencoder.h>
 
 namespace souxin {
 namespace {
@@ -195,6 +197,7 @@ std::vector<Choice> Lexicon::choices(const PinyinContext &ctx, bool personalize)
             if (match == result.end()) {
                 result.insert(result.begin(), {pref->second, Source::Learned});
             } else if (local[match->index].sentence().back()->to()->index() == ctx.size()) {
+                match->pinned = true;
                 std::rotate(result.begin(), match, match + 1);
             }
         }
@@ -224,16 +227,72 @@ void Lexicon::remember(const std::string &code, const std::string &word) {
     dirty_ = true;
 }
 
+// libime may learn a sentence as several separate words. When the user
+// selected the segments individually, save their complete reading instead.
+bool Lexicon::learnSegments(const PinyinContext &ctx, const std::string &word) {
+    if (!validText(word)) return false;
+    size_t length = 0;
+    for (auto ch : fcitx::utf8::MakeUTF8CharRange(word)) {
+        if (!(ch >= 0x3400 && ch <= 0x9fff) && !(ch >= 0x20000 && ch <= 0x323af) &&
+            ch != 0x3007) return false;
+        ++length;
+    }
+    if (length < 2 || length > 16) return false;
+    // Abbreviated input is fine. Only the resolved syllables go into the trie.
+    std::string encoded;
+    for (const auto &segment : ctx.selectedWordsWithPinyin()) encoded += segment.second;
+    if (encoded.size() != 2 * length ||
+        !PinyinEncoder::isValidUserPinyin(encoded.data(), encoded.size())) return false;
+    auto full = ctx.selectedFullPinyin();
+    auto *dict = ime_.dict();
+    size_t d = 0;
+    while (d < dict->dictSize() && !dict->lookupWord(d, full, word)) ++d;
+    if (d == dict->dictSize()) dict->addWord(TrieDictionary::UserDict, full, word);
+#ifdef SOUXIN_HISTORY_WITH_CODE
+    ime_.model()->history().addWithCode({{word, encoded}});
+#else
+    ime_.model()->history().add(std::vector<std::string>{word});
+#endif
+    return true;
+}
+
+bool Lexicon::canForget(const PinyinContext &ctx, const Choice &choice) const {
+    if (ctx.selectedLength() || ctx.cursor() != ctx.size()) return false;
+    if (choice.source == Source::Learned) return true;
+    if (choice.source != Source::Local || choice.index >= ctx.candidatesToCursor().size())
+        return false;
+    if (choice.pinned || !ime_.model()->history().isUnknown(choice.text)) return true;
+    auto full = ctx.candidateFullPinyin(choice.index);
+    return ime_.dict()->lookupWord(TrieDictionary::UserDict, full, choice.text).has_value();
+}
+
+void Lexicon::forget(PinyinContext &ctx, const Choice &choice) {
+    if (!canForget(ctx, choice)) return;
+    auto code = ctx.userInput();
+    std::string full;
+    if (choice.source == Source::Local) full = ctx.candidateFullPinyin(choice.index);
+    // Re-decode the same composition without a stale lattice or context bias.
+    ctx.clear();
+    ctx.clearContextWords();
+    if (!full.empty()) ime_.dict()->removeWord(TrieDictionary::UserDict, full, choice.text);
+    ime_.model()->history().forget(choice.text);
+    // Also remove pins from alternative spellings, including abbreviations.
+    std::erase_if(corrections_, [&](auto &entry) { return entry.second == choice.text; });
+    dirty_ = true;
+    ctx.type(code);
+}
+
 std::optional<std::string> Lexicon::choose(PinyinContext &ctx, const Choice &choice,
                                            bool learn, bool explicitSelection) {
     auto text = choice.text;
     if (choice.source == Source::Local) {
         if (choice.index >= ctx.candidatesToCursor().size()) return {};
+        bool segmented = ctx.selectedLength() != 0;
         ctx.selectCandidatesToCursor(choice.index);
         if (!ctx.selected()) return {};
         text = ctx.selectedSentence();
         if (learn) {
-            ctx.learn();
+            if (!segmented || !learnSegments(ctx, text)) ctx.learn();
             dirty_ = true;
         }
     }

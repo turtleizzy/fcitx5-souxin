@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -8,10 +9,15 @@
 #include <string_view>
 
 #include <fcitx-utils/event.h>
+#include <fcitx/action.h>
 #include <fcitx/addonmanager.h>
+#include <fcitx/globalconfig.h>
 #include <fcitx/inputcontext.h>
+#include <fcitx/inputmethodengine.h>
 #include <fcitx/inputpanel.h>
 #include <fcitx/instance.h>
+#include <fcitx/statusarea.h>
+#include <fcitx/userinterfacemanager.h>
 
 namespace {
 using namespace fcitx;
@@ -33,6 +39,15 @@ public:
     ~Client() override { destroy(); }
     const char *frontend() const override { return "souxin-test"; }
 
+    bool edge(KeySym sym, bool release, KeyStates states = KeyStates{}) {
+        KeyEvent event(this, Key(sym, states), release);
+        return keyEvent(event);
+    }
+    void tapShift() {
+        edge(FcitxKey_Shift_L, false);
+        edge(FcitxKey_Shift_L, true, KeyState::Shift);
+    }
+
     bool send(KeySym sym, KeyStates states = KeyStates{}) {
         Key key(sym, states);
         KeyEvent press(this, key);
@@ -53,6 +68,12 @@ public:
         auto list = inputPanel().candidateList();
         require(list && list->size() > index, "missing candidate " + std::to_string(index));
         return list->candidate(index).text().toString();
+    }
+
+    bool canForget(int index) {
+        auto list = inputPanel().candidateList();
+        return list && index < list->size() && list->toActionable() &&
+               list->toActionable()->hasAction(list->candidate(index));
     }
 
     void expectCommit(const std::string &expected) {
@@ -210,17 +231,183 @@ void dumpCandidates(Client &client) {
     }
 }
 
+void reserveShift(Instance &instance, const char *key) {
+    RawConfig global;
+    global["Hotkey/AltTriggerKeys/0"] = key;
+    instance.globalConfig().load(global, true);
+    require(Key(key).checkKeyList(instance.globalConfig().altTriggerKeys()),
+            "test profile did not apply the global shortcut");
+}
+
+void testModes(Instance &instance, Client &client) {
+    auto actions = client.statusArea().actions(StatusGroup::InputMethod);
+    auto action = [&](const std::string &name) {
+        auto *item = instance.userInterfaceManager().lookupAction(name);
+        require(item && std::find(actions.begin(), actions.end(), item) != actions.end(),
+                "input method status action not attached: " + name);
+        return item;
+    };
+    auto *language = action("souxin-language");
+    auto *width = action("souxin-width");
+    auto *punctuation = action("souxin-punctuation");
+    auto english = [&] { return language->isChecked(&client); };
+    auto *engine = instance.inputMethodEngine(&client);
+    require(!english() && !width->isChecked(&client) && punctuation->isChecked(&client),
+            "unexpected default modes");
+
+    reserveShift(instance, "Shift+Shift_L");
+    client.tapShift();
+    require(!english(), "left Shift conflicted with the global shortcut");
+    reserveShift(instance, "Shift+Shift_R");
+    client.edge(FcitxKey_Shift_L, false);
+    require(!client.send(FcitxKey_A, KeyState::Shift), "Shift+A was swallowed");
+    client.edge(FcitxKey_Shift_L, true, KeyState::Shift);
+    client.edge(FcitxKey_Shift_L, false);
+    client.send(FcitxKey_Control_L, KeyState::Shift);
+    client.edge(FcitxKey_Shift_L, true, KeyState::Shift);
+    client.send(FcitxKey_Shift_L, KeyState::Ctrl);
+    require(!english(), "modifier chord toggled language");
+    client.tapShift();
+    require(english() && language->shortText(&client) == "英文" &&
+            engine->subModeLabel(*instance.inputMethodEntry(&client), client) == "英",
+            "bare left Shift did not switch language");
+    for (auto key : {FcitxKey_e, FcitxKey_comma, FcitxKey_space, FcitxKey_Return})
+        require(!client.send(key), "English input did not pass through");
+    client.expectCommit("");
+    client.expectIdle();
+    language->activate(&client);
+    require(!english(), "language status action had no effect");
+
+    client.type("tianqi");
+    require(client.send(FcitxKey_period, KeyState::Ctrl), "missing punctuation shortcut");
+    require(!punctuation->isChecked(&client), "punctuation status did not update");
+    require(client.candidate(0) == "天气", "mode hotkey cleared the composition");
+    client.press(FcitxKey_comma);
+    client.expectCommit("天气,");
+    require(!client.send(FcitxKey_comma), "English comma did not pass through");
+    punctuation->activate(&client);
+    client.press(FcitxKey_comma);
+    client.expectCommit("、");
+
+    client.edge(FcitxKey_Shift_L, false);
+    require(client.send(FcitxKey_space, KeyState::Shift), "missing width shortcut");
+    client.edge(FcitxKey_Shift_L, true, KeyState::Shift);
+    require(!english() && width->isChecked(&client), "width shortcut changed language");
+    client.press(FcitxKey_3);
+    client.press(FcitxKey_period);
+    client.press(FcitxKey_1);
+    client.press(FcitxKey_space);
+    client.expectCommit("３．１　");
+    client.tapShift();
+    client.type("hello");
+    client.press(FcitxKey_space);
+    client.expectCommit("ｈｅｌｌｏ　");
+    width->activate(&client);
+    client.tapShift();
+    client.type("tianqi");
+    client.press(FcitxKey_Left);
+    client.press(FcitxKey_Left);
+    client.press(FcitxKey_1);
+    client.tapShift();
+    client.expectCommit("天qi");
+    client.expectIdle();
+    client.tapShift();
+    require(!english(), "failed to leave English mode");
+
+    RawConfig options;
+    options["LeftShiftSwitch"] = "False";
+    options["FullWidth"] = "True";
+    options["ChinesePunctuation"] = "False";
+    options["FullWidthKeys/0"] = "Control+F9";
+    engine->setConfig(options);
+    client.tapShift();
+    require(!english() && width->isChecked(&client) && !punctuation->isChecked(&client),
+            "mode configuration was ignored");
+    require(client.send(FcitxKey_F9, KeyState::Ctrl) && !width->isChecked(&client),
+            "custom width shortcut did not override the default");
+}
+
+void testLearning(Instance &instance, Client &client, std::string_view scenario) {
+    const bool terminal = scenario == "terminal-segments";
+    const bool learn = terminal || scenario == "learn-segments";
+    if (terminal) client.setCapabilityFlags(CapabilityFlag::Terminal);
+    const bool locked = scenario == "learning-disabled";
+    require(!client.send(FcitxKey_1, KeyState::Ctrl), "swallowed idle Ctrl+1");
+    // The abbreviation has no correction pin. It can only benefit from
+    // learning the complete word rather than the two component words.
+    client.type("sjpg");
+    require((client.candidate(0) == "世界苹果") != learn, "unexpected abbreviation result");
+    if (learn) {
+        client.press(FcitxKey_Escape);
+        client.type("shijiepingguo");
+        for (int i = 0; i < 7; ++i) client.press(FcitxKey_Left);
+        require(client.candidate(0) == "世界", "missing first segment");
+        client.press(FcitxKey_1);
+        client.expectCommit("");
+        require(client.candidate(0) == "苹果", "missing second segment");
+        client.press(FcitxKey_space);
+        client.expectCommit("世界苹果");
+    } else if (locked) {
+        require(!client.canForget(0) && !client.send(FcitxKey_1, KeyState::Ctrl),
+                "learning disabled but forget still active");
+        client.press(FcitxKey_Escape);
+    } else {
+        require(client.canForget(0), "missing learned candidate action");
+        auto old = client.inputPanel().candidateList();
+        auto *menu = old->toActionable();
+        auto actions = menu->candidateActions(old->candidate(0));
+        require(actions.size() == 1, "missing forget action");
+        client.setCapabilityFlags(CapabilityFlag::Sensitive);
+        client.expectIdle();
+        menu->triggerAction(old->candidate(0), actions.front().id());
+        client.setCapabilityFlags(CapabilityFlag::Terminal);
+        client.type("sjpg");
+        require(!client.canForget(0) && !client.send(FcitxKey_1, KeyState::Ctrl),
+                "terminal should not modify learning data");
+        client.setCapabilityFlags(CapabilityFlag::NoFlag);
+        client.type("sjpg");
+        menu->triggerAction(old->candidate(0), actions.front().id());
+        require(client.candidate(0) == "世界苹果" && client.canForget(0),
+                "stale candidate action was applied");
+        if (scenario == "forget-key") {
+            require(client.send(FcitxKey_1, {KeyState::Ctrl, KeyState::Repeat}) &&
+                        client.candidate(0) == "世界苹果", "auto-repeat forgot a word");
+            require(client.send(FcitxKey_1, KeyState::Ctrl), "unhandled forget key");
+        } else {
+            auto list = client.inputPanel().candidateList();
+            list->toActionable()->triggerAction(list->candidate(0), actions.front().id());
+        }
+        client.expectCommit("");
+        require(client.candidate(0) != "世界苹果", "forgotten preference still active");
+        client.press(FcitxKey_Return);
+        client.expectCommit("sjpg");
+    }
+    instance.save();
+}
+
 void testCustom(Instance &instance, Client &client) {
     client.type("nihao");
     require(client.candidate(1) == "备用文本" && client.candidate(2) == "你好",
             "duplicate local candidate shifted an earlier shortcut");
+    require(!client.canForget(1) && !client.send(FcitxKey_2, KeyState::Ctrl),
+            "shortcut offered for deletion");
     client.press(FcitxKey_2);
     client.expectCommit("备用文本");
     client.type("xi'an");
     require(client.candidate(0) == "西安" && client.candidate(1) == "溪鞍",
             "imported pronunciation with an explicit boundary was not promoted");
+    require(!client.canForget(1), "unlearned imported entry offered for deletion");
     client.press(FcitxKey_2);
     client.expectCommit("溪鞍");
+    client.type("xi'an");
+    int imported = client.candidate(0) == "溪鞍" ? 0 : 1;
+    require(client.candidate(imported) == "溪鞍" && client.canForget(imported),
+            "imported choice did not learn");
+    require(client.send(static_cast<KeySym>(FcitxKey_1 + imported), KeyState::Ctrl),
+            "did not forget imported preference");
+    require(client.candidate(0) == "西安" && client.candidate(1) == "溪鞍" && !client.canForget(1),
+            "forget changed imported dictionary or failed to reset preference");
+    client.press(FcitxKey_Escape);
     client.press(FcitxKey_comma);
     client.expectCommit("、");
     require(client.send(FcitxKey_quotedbl, KeyState::Shift), "missing opening quote");
@@ -247,6 +434,7 @@ void testCustom(Instance &instance, Client &client) {
     client.type("zdy");
     client.press(FcitxKey_space);
     client.expectCommit("重新载入");
+    testModes(instance, client);
 }
 
 void testCloud(Instance &instance, Client &client, std::string_view scenario) {
@@ -272,9 +460,17 @@ void testCloud(Instance &instance, Client &client, std::string_view scenario) {
                 "invalid probe input");
     }
     client.type(code);
+    if (scenario == "english") {
+        reserveShift(instance, "Shift+Shift_R");
+        client.tapShift();
+        client.expectCommit(code);
+        for (char c : code)
+            require(!client.send(static_cast<KeySym>(c)), "English key started a composition");
+    }
     if (scenario == "privacy-change") client.setCapabilityFlags(CapabilityFlag::Sensitive);
     if (scenario == "focus-loss") client.focusOut();
-    const bool dropped = scenario == "privacy-change" || scenario == "focus-loss";
+    const bool dropped = scenario == "privacy-change" || scenario == "focus-loss" ||
+                         scenario == "english";
     if (scenario == "page") {
         client.press(FcitxKey_Page_Down);
         client.press(FcitxKey_Page_Up);
@@ -420,6 +616,23 @@ int main(int argc, char *argv[]) try {
         client.type("shi");
         client.press(FcitxKey_space);
         client.expectCommit(learned);
+        client.type("shi");
+        require(client.canForget(0), "system choice did not learn");
+        auto list = client.inputPanel().candidateList();
+        auto *menu = list->toActionable();
+        auto &entry = list->candidate(0);
+        auto action = menu->candidateActions(entry).front().id();
+        client.press(FcitxKey_Page_Down);
+        menu->triggerAction(entry, action);
+        require(!client.send(FcitxKey_1, KeyState::Ctrl), "forgot entry from wrong page");
+        client.press(FcitxKey_Page_Up);
+        require(client.send(FcitxKey_1, KeyState::Ctrl), "failed to forget system preference");
+        require(client.candidate(0) == "是", "did not restore system ordering");
+        client.press(FcitxKey_Escape);
+    } else if (scenario == "terminal-segments" || scenario == "learn-segments" ||
+               scenario == "forget-key" || scenario == "forget-menu" ||
+               scenario == "learning-disabled") {
+        testLearning(instance, client, scenario);
     } else if (scenario == "custom") {
         testCustom(instance, client);
     } else if (scenario == "rank-souxin" || builtin) {

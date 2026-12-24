@@ -166,6 +166,19 @@ target.write_bytes(response.read_bytes())
         self.assertEqual(target.read_bytes(), original)
         self.assertEqual(list(self.default.iterdir()), [target])
 
+    def test_protect_managed_dictionaries(self):
+        self.default.mkdir(parents=True)
+        for name in ("souxin-personal", "sogou-weekly"):
+            target = self.default / (name + ".dict")
+            target.write_bytes(b"existing")
+            source = self.root / (name + ".tsv")
+            source.write_text("海风\thai feng\n", encoding="utf-8")
+            self.cli("import", source, ok=False)
+            self.cli("import", source, "--name", name, ok=False)
+            if name == "souxin-personal":
+                self.cli("remove", name, ok=False)
+            self.assertEqual(target.read_bytes(), b"existing")
+
     def test_invalid_name_and_boost(self):
         self.tsv.write_text("搜新\tsou xin\t1\n", encoding="utf-8")
         for name in ("", "../escape", ".hidden", str(self.root / "escape"), "x\ny"):

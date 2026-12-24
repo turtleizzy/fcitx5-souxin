@@ -27,7 +27,7 @@ systemctl --user enable --now souxin-cloud.socket
 
 ## 可复核的联网结果
 
-在本机临时解包 DEB，逐例新建隔离配置和服务进程，加载[本次新词库](dictionaries.md)。测试只透传预定样例的请求，从本次实际回复中取期望值，再检查带云标的候选和上屏结果。往返时间从转交本地服务开始计算，包含本地通信、建立 HTTPS 连接和服务响应，不含按键、防抖、界面重绘或人工选择。
+在本机临时解包 0.1.0 的 DEB，逐例新建隔离配置和服务进程，加载[本次新词库](dictionaries.md)。测试只透传预定样例的请求，从本次实际回复中取期望值，再检查带云标的候选和上屏结果。往返时间从转交本地服务开始计算，包含本地通信、建立 HTTPS 连接和服务响应，不含按键、防抖、界面重绘或人工选择。
 
 | 全拼 | 本地首选 | 搜狗实际返回，依次排列 | 实测选词 | 往返 |
 | --- | --- | --- | --- | ---: |
@@ -38,12 +38,13 @@ systemctl --user enable --now souxin-cloud.socket
 
 前三例特意选自本地前五没有目标词的样例。第四例检查本地首选能否抵御低质量的网络结果。测试中主动选择了错误的同音候选，学习已关闭。另一次独立的 GTK 3 输入框测试经 `systemd-socket-activate` 唤起服务，按 2 确认「你好李焕英」进入应用。以上是功能实测，样本不足以统计日常命中率和延迟分布。
 
-从项目根目录执行以下命令。CTest 全程离线。最后两条命令会联网，分别使用指定样例和模拟键入的 `nihaolihuanying`。词库和接口返回会变化，复测时先确认离线首选和返回词是否仍符合样例。
+从项目根目录执行以下命令。CTest 全程离线。第二条命令会联网下载一份新词库到构建目录，不会覆盖个人词库。最后两条命令会联网，分别使用指定样例和模拟键入的 `nihaolihuanying`。词库和接口返回会变化，复测时先确认离线首选和返回词是否仍符合样例。
 
 ```sh
 ctest --test-dir build -R 'cloud' --output-on-failure
+tools/souxin-dict --directory build/bench/dicts update --boost 1
 python3 -B tests/live_cloud.py --dict build/bench/dicts/sogou-weekly.dict \
-    --sample liangwenfeng --deb build/deb/fcitx5-souxin_0.1.0_amd64.deb
+    --sample liangwenfeng --deb build/deb/fcitx5-souxin_0.2.0_amd64.deb
 python3 -B tests/gtk_smoke.py build --cloud
 ```
 

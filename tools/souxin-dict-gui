@@ -1,0 +1,454 @@
+#!/usr/bin/python3 -I
+"""GTK 3 manager for Souxin's personal words and independent dictionaries."""
+from datetime import datetime
+from decimal import Decimal
+import os
+from pathlib import Path
+import re
+import runpy
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+
+
+CLI = Path(__file__).resolve().with_name("souxin-dict")
+# Reuse the CLI's path and input checks. All imports still go through its verifier.
+helpers = runpy.run_path(str(CLI))
+PERSONAL = helpers["PERSONAL"]
+WEEKLY = helpers["WEEKLY"]
+
+
+def command(*args):
+    try:
+        result = subprocess.run(args, capture_output=True, encoding="utf-8", timeout=300)
+    except FileNotFoundError as exc:
+        raise ValueError(f"缺少程序 {exc.filename}，请检查安装。") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError("处理超时，请检查网络或分批导入词库。") from exc
+    if result.returncode:
+        raise ValueError(result.stderr.strip() or f"{args[0]} 退出码 {result.returncode}")
+    return result.stdout
+
+
+def entry(word, spelling):
+    word, spelling = word.strip(), spelling.strip().replace("ü", "v")
+    if not word or word.startswith("#") or any(c.isspace() for c in word):
+        raise ValueError("请输入词语，不能包含空白或以 # 开头。")
+    syllables = re.split(" +|'", spelling)
+    if len(syllables) != len(word) or any(not re.fullmatch("[a-z]{1,6}|[A-Z]", s)
+                                         for s in syllables):
+        raise ValueError("每字一个无声调音节，用空格或英文单引号分隔，例如 ju shen zhi neng。")
+    aliases = {"lue": "lve", "nue": "nve"}
+    return word, "'".join(aliases.get(s, s) for s in syllables)
+
+
+def stamp(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"无法管理非常规文件 {path.name}。请检查目录和符号链接。")
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+class Store:
+    """Use a single verified .dict as the authoritative copy, with no sidecar to desync."""
+    def __init__(self, directory=None):
+        self.root = Path(directory) if directory is not None else helpers["default_directory"]()
+
+    def cli(self, *args, directory=None):
+        return command(sys.executable, "-I", CLI, "--directory", directory or self.root, *args)
+
+    def catalog(self):
+        files = {}
+        for path in self.root.glob("*.dict"):
+            if not path.is_symlink() and path.is_file() and path.stem.isprintable():
+                current = stamp(path)
+                if current is not None:
+                    files[path.stem] = current
+        return files
+
+    def check(self, name, expected):
+        target = self.root / helpers["filename"](name)
+        if stamp(target) != expected:
+            raise ValueError(f"「{name}」已在别处更改。本次未写入，请重新加载后再试。")
+        return target
+
+    def words(self, expected):
+        path = self.check(PERSONAL, expected)
+        if expected is None:
+            return {}
+        rows = command("libime_pinyindict", "-d", path, "-")
+        words = {}
+        for line in rows.splitlines():
+            word, spelling, raw = line.split()
+            key = entry(word, spelling)
+            if key in words:
+                raise ValueError("个人词库中有重复记录，已暂停编辑。")
+            # Preserve the binary score when rebuilding; round only in the view.
+            weight = format(Decimal(raw), "f")
+            helpers["parse_weight"](weight)
+            words[key] = weight
+        if not words:
+            raise ValueError("个人词库为空或无法读取，已暂停编辑。")
+        self.check(PERSONAL, expected)
+        return words
+
+    def _install(self, name, expected, build):
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        target = self.check(name, expected)
+        with tempfile.TemporaryDirectory(dir=self.root) as tmp:
+            work = Path(tmp)
+            build(work)
+            binary = work / target.name
+            # A download or compilation can take a while. Recheck the exact
+            # file the user approved, then publish on the same filesystem.
+            self.check(name, expected)
+            if expected is None:
+                os.link(binary, target)  # never clobber a newly created file
+            else:
+                binary.replace(target)
+
+    def save_words(self, words, expected):
+        if not words:
+            self._remove(PERSONAL, expected)
+            return
+
+        def compile_words(work):
+            source = work / "words.tsv"
+            with source.open("w", encoding="utf-8") as out:
+                for (word, spelling), weight in words.items():
+                    if entry(word, spelling) != (word, spelling):
+                        raise ValueError("词语或拼音格式无效。")
+                    helpers["parse_weight"](weight)
+                    out.write(f"{word}\t{spelling}\t{weight}\n")
+            self.cli("import", source, directory=work)
+            (work / "words.dict").rename(work / helpers["filename"](PERSONAL))
+        self._install(PERSONAL, expected, compile_words)
+
+    def import_file(self, path, name, boost, expected=None):
+        if name in (PERSONAL, WEEKLY):
+            raise ValueError("该名称用于个人词条或官方新词，请另取词库名。")
+        self._install(name, expected, lambda work: self.cli(
+            "import", Path(path).absolute(), "--name", name, "--boost", boost, directory=work))
+
+    def update(self, boost, expected=None):
+        self._install(WEEKLY, expected, lambda work: self.cli(
+            "update", "--boost", boost, directory=work))
+
+    def _remove(self, name, expected):
+        if expected is None:
+            raise ValueError("未找到所选词库，请重新加载。")
+        self.check(name, expected).unlink()
+
+    def remove(self, name, expected):
+        if name == PERSONAL:
+            raise ValueError("请在个人词条页逐条删除。")
+        self._remove(name, expected)
+
+    def reload(self):
+        return self.cli("reload").strip()
+
+
+def button(label, callback, style=None):
+    b = Gtk.Button(label=label)
+    b.connect("clicked", callback)
+    if style:
+        b.get_style_context().add_class(style)
+    return b
+
+
+def spin(value=0):
+    s = Gtk.SpinButton.new_with_range(-10, 10, 0.25)
+    s.set_digits(2)
+    s.set_numeric(True)
+    s.set_value(value)
+    s.set_tooltip_text("范围 -10 到 10。越大越优先，综合词库建议从 0 开始。")
+    return s
+
+
+def bar(*widgets):
+    row = Gtk.Box(spacing=8)
+    for w in widgets:
+        row.add(w)
+    return row
+
+
+def table(page, labels):
+    model = Gtk.ListStore(*([str] * len(labels)))
+    view = Gtk.TreeView(model=model)
+    for i, text in enumerate(labels):
+        col = Gtk.TreeViewColumn(text, Gtk.CellRendererText(ellipsize=3, ypad=7), text=i)
+        col.set_expand(i < 2)
+        col.set_resizable(True)
+        col.set_min_width({"修改时间": 160, "大小": 110}.get(text, 82))
+        view.append_column(col)
+    area = Gtk.ScrolledWindow(vexpand=True, shadow_type=Gtk.ShadowType.IN)
+    area.add(view)
+    overlay = Gtk.Overlay()
+    overlay.add(area)
+    hint = Gtk.Label(justify=Gtk.Justification.CENTER)
+    hint.get_style_context().add_class("dim-label")
+    overlay.add_overlay(hint)
+    overlay.set_overlay_pass_through(hint, True)
+    page.add(overlay)
+    return view, hint
+
+
+def selection(view):
+    model, item = view.get_selection().get_selected()
+    return tuple(model[item]) if item is not None else ()
+
+
+class Manager:
+    def __init__(self, application, store):
+        self.store = store
+        self.busy = False
+        self.files, self.words = {}, {}
+        self.window = Gtk.ApplicationWindow(application=application, title="搜新拼音 · 词库管理")
+        self.window.set_default_size(790, 530)
+        self.window.connect("delete-event", lambda *_: self.busy)
+        header = Gtk.HeaderBar(title="搜新拼音 · 词库管理", show_close_button=True)
+        self.window.set_titlebar(header)
+        self.refresh = button("重新加载", lambda *_: self.run("正在重新加载", reload=True))
+        header.pack_end(self.refresh)
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, margin=14, spacing=12)
+        self.window.add(body)
+        self.tabs = Gtk.Notebook(vexpand=True)
+        body.add(self.tabs)
+        self.spinner = Gtk.Spinner()
+        self.status = Gtk.Label(xalign=0, wrap=True, hexpand=True)
+        body.add(bar(self.spinner, self.status))
+
+        personal = self.page("个人词条")
+        self.word = Gtk.Entry(placeholder_text="词语", width_chars=12)
+        self.spelling = Gtk.Entry(placeholder_text="全拼，如 ju shen zhi neng", hexpand=True)
+        # The user is entering the spelling itself, even when Souxin is active.
+        self.spelling.set_property("im-module", "gtk-im-context-simple")
+        self.weight = spin(1)
+        self.add = button("添加词条", self.add_word, "suggested-action")
+        personal.add(bar(self.word, self.spelling, Gtk.Label(label="权重"), self.weight, self.add))
+        self.search = Gtk.SearchEntry(placeholder_text="按词语或拼音查找", hexpand=True)
+        self.search.connect("changed", lambda *_: self.fill_words())
+        self.total = Gtk.Label()
+        self.remove_word = button("删除所选词条", self.delete_word)
+        personal.add(bar(self.search, self.total, self.remove_word))
+        self.entries, self.word_hint = table(personal, ["词语", "全拼", "权重"])
+        self.entries.set_tooltip_text("双击词条可调整权重")
+        self.entries.connect("row-activated", self.prefill)
+        self.entries.get_selection().connect("changed", lambda *_:
+            self.remove_word.set_sensitive(bool(selection(self.entries))))
+
+        extra = self.page("扩展词库")
+        self.remove_dict = button("删除所选词库", self.delete_dict)
+        extra.add(bar(button("导入本地词库…", self.choose, "suggested-action"),
+                      button("更新搜狗新词…", lambda *_: self.options(None)),
+                      Gtk.Label(hexpand=True), self.remove_dict))
+        extra.add(Gtk.Label(label="支持搜狗 .scel 和 UTF-8 文本。文本每行用 Tab 分隔词语、全拼和可选权重。",
+                            xalign=0, wrap=True))
+        self.catalog, self.file_hint = table(extra, ["词库名", "来源", "大小", "修改时间"])
+        self.catalog.get_selection().connect("changed", lambda *_:
+            self.remove_dict.set_sensitive(bool(selection(self.catalog))))
+        self.window.show_all()
+        self.run("正在读取词库")
+
+    def page(self, title):
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, margin=14, spacing=10)
+        self.tabs.append_page(page, Gtk.Label(label=title))
+        return page
+
+    def message(self, title, detail, action=None):
+        dialog = Gtk.MessageDialog(transient_for=self.window, modal=True, text=title,
+            message_type=Gtk.MessageType.WARNING if action else Gtk.MessageType.ERROR)
+        dialog.format_secondary_text(detail)
+        dialog.add_button("取消" if action else "关闭", Gtk.ResponseType.CANCEL)
+        if action:
+            yes = dialog.add_button(action, Gtk.ResponseType.OK)
+            yes.get_style_context().add_class("destructive-action")
+        dialog.set_default_response(Gtk.ResponseType.CANCEL)
+        answer = dialog.run()
+        dialog.destroy()
+        return answer == Gtk.ResponseType.OK
+
+    def run(self, title, action=None, reload=False, clear=False):
+        if self.busy:
+            return
+        self.busy = True
+        self.tabs.set_sensitive(False)
+        self.refresh.set_sensitive(False)
+        self.spinner.start()
+        self.status.set_text(title + "…")
+
+        def worker():
+            error, notice, files, words = "", "", {}, None
+            if action or reload:
+                try:
+                    if action:
+                        action()
+                    notice = "更改已保存。" if action else ""
+                    notice += self.store.reload()
+                except Exception as exc:
+                    error = str(exc)
+            try:
+                files = self.store.catalog()
+                words = self.store.words(files.get(PERSONAL))
+            except Exception as exc:
+                error += f"\n无法读取个人词库，已暂停编辑。\n{exc}"
+            GLib.idle_add(finish, files, words, error, notice)
+
+        def finish(files, words, error, notice):
+            self.files, self.words = files, words
+            self.busy = False
+            self.tabs.set_sensitive(True)
+            self.refresh.set_sensitive(True)
+            self.add.set_sensitive(words is not None)
+            self.spinner.stop()
+            if clear and notice:
+                self.word.set_text("")
+                self.spelling.set_text("")
+                self.search.set_text("")
+            self.fill_words()
+            self.remove_dict.set_sensitive(False)
+            model = self.catalog.get_model()
+            model.clear()
+            for name, (_, _, size, mtime) in sorted(files.items()):
+                if name != PERSONAL:
+                    model.append((name, "搜狗新词" if name == WEEKLY else "本地导入",
+                                  GLib.format_size(size), datetime.fromtimestamp(mtime / 1e9).strftime("%Y-%m-%d %H:%M")))
+            self.file_hint.set_text("" if len(model) else "还没有扩展词库\n可导入本地文件，或从搜狗更新网络流行新词")
+            self.status.set_text(notice or ("未能完成操作。" if error else "更改后会自动通知搜新拼音，正在组字时会等到本次组字完成。"))
+            if error:
+                self.message("更改已保存，重载或刷新失败" if notice else "未能完成操作", error.strip())
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def fill_words(self):
+        needle = self.search.get_text().lower().replace(" ", "").replace("'", "").replace("ü", "v")
+        model = self.entries.get_model()
+        model.clear()
+        self.remove_word.set_sensitive(False)
+        for (word, spelling), weight in sorted((self.words or {}).items()):
+            if needle in word.lower() or needle in spelling.lower().replace("'", ""):
+                model.append((word, spelling.replace("'", " "), f"{float(weight):g}"))
+        self.total.set_text(f"{len(model)} / {len(self.words or {})} 条")
+
+        if self.words is None:
+            hint = "个人词库无法读取，已暂停编辑"
+        elif needle:
+            hint = "没有符合条件的词条"
+        else:
+            hint = "还没有个人词条\n在上方填写词语和全拼，点击「添加词条」"
+        self.word_hint.set_text("" if len(model) else hint)
+
+    def prefill(self, view, path, column):
+        word, spelling, weight = view.get_model()[path]
+        self.word.set_text(word)
+        self.spelling.set_text(spelling)
+        self.weight.set_value(float(weight))
+        self.weight.grab_focus()
+
+    def add_word(self, *_):
+        try:
+            key = entry(self.word.get_text(), self.spelling.get_text())
+        except ValueError as exc:
+            self.message("请检查词条", str(exc))
+            return
+        self.weight.update()
+        value = str(self.weight.get_value())
+        if key in self.words:
+            old = float(self.words[key])
+            if not self.message("更新已有词条的权重？",
+                                f"{key[0]}（{key[1]}）  {old:g} → {value}", "更新"):
+                return
+        words = dict(self.words)
+        words[key] = value
+        seen = self.files.get(PERSONAL)
+        self.run("正在校验并保存词条", lambda: self.store.save_words(words, seen), clear=True)
+
+    def delete_word(self, *_):
+        row = selection(self.entries)
+        if not row or not self.message("删除这一条个人词条？", f"{row[0]}（{row[1]}）", "删除"):
+            return
+        words = dict(self.words)
+        del words[entry(*row[:2])]
+        seen = self.files[PERSONAL]
+        self.run("正在保存个人词库", lambda: self.store.save_words(words, seen))
+
+    def choose(self, *_):
+        chooser = Gtk.FileChooserDialog(title="选择搜狗细胞词库或 UTF-8 文本", transient_for=self.window,
+                                        action=Gtk.FileChooserAction.OPEN)
+        chooser.add_buttons("取消", Gtk.ResponseType.CANCEL, "打开", Gtk.ResponseType.OK)
+        chooser.set_local_only(True)
+        path = chooser.get_filename() if chooser.run() == Gtk.ResponseType.OK else None
+        chooser.destroy()
+        if path:
+            self.options(Path(path))
+
+    def options(self, path):
+        weekly = path is None
+        title = "更新搜狗网络流行新词" if weekly else "导入本地词库"
+        dialog = Gtk.Dialog(title=title, transient_for=self.window, modal=True)
+        dialog.add_buttons("取消", Gtk.ResponseType.CANCEL, "下载并更新" if weekly else "导入", Gtk.ResponseType.OK)
+        content = dialog.get_content_area()
+        content.set_border_width(18)
+        content.set_spacing(12)
+        if weekly:
+            content.add(Gtk.Label(label="从 pinyin.sogou.com 下载官方词库。仅本次联网，不上传个人词条。"))
+        else:
+            name_field = Gtk.Entry(text=path.stem, hexpand=True)
+            content.add(bar(Gtk.Label(label="词库名"), name_field))
+        boost = spin(1 if weekly else 0)
+        content.add(bar(Gtk.Label(label="整库加权"), boost, Gtk.Label(label="会叠加到每个词条的权重")))
+        dialog.show_all()
+        accepted = dialog.run() == Gtk.ResponseType.OK
+        name = WEEKLY if weekly else name_field.get_text().strip()
+        boost.update()
+        weight = str(boost.get_value())
+        dialog.destroy()
+        if not accepted:
+            return
+        seen = self.files.get(name)
+        if name in (PERSONAL, WEEKLY) and not weekly:
+            self.message("名称已保留", "请另取词库名，保留个人词条与官方新词的独立更新。")
+            return
+        if seen and not self.message("替换整个同名词库？",
+                                     f"「{name}」的旧版本将被替换，无法撤销。", "替换"):
+            return
+        if weekly:
+            self.run("正在下载并校验官方新词", lambda: self.store.update(weight, seen))
+        else:
+            self.run("正在导入并校验词库", lambda: self.store.import_file(path, name, weight, seen))
+
+    def delete_dict(self, *_):
+        row = selection(self.catalog)
+        if not row or not self.message("删除整个扩展词库？",
+                                       f"将移除「{row[0]}」。源文件与其他词库会保留。", "删除"):
+            return
+        seen = self.files[row[0]]
+        self.run("正在删除词库", lambda: self.store.remove(row[0], seen))
+
+
+def main():
+    global Gtk, GLib
+    if sys.argv[1:] == ["--help"]:
+        print("搜新拼音词库管理。可添加个人词条、导入 SCEL 与 UTF-8 词库，或更新流行新词。")
+        return 0
+    import gi
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import GLib, Gtk
+
+    app = Gtk.Application(application_id="org.fcitx.Souxin.Dictionary")
+    def activate(application):
+        if application.get_active_window():
+            application.get_active_window().present()
+        else:
+            Manager(application, Store())
+    app.connect("activate", activate)
+    return app.run(sys.argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

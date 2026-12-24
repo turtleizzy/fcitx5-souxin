@@ -142,6 +142,41 @@ def run_default(executable, home, env):
                    input=learned, encoding="utf-8", timeout=20)
 
 
+def run_learning(executable, home, env):
+    saved = home / "data/fcitx5/souxin"
+    config = home / "config/fcitx5/conf/souxin.conf"
+    config.parent.mkdir(exist_ok=True)
+
+    def run(scenario):
+        subprocess.run([executable, scenario], env=env, cwd=home, check=True, timeout=20)
+
+    def check_files(learned):
+        dictionary = subprocess.check_output(
+            ["libime_pinyindict", "-d", saved / "user.dict", "-"],
+            env=env, cwd=home, encoding="utf-8", timeout=5)
+        history = subprocess.check_output(
+            ["libime_history", saved / "history", "-"],
+            env=env, cwd=home, encoding="utf-8", timeout=5)
+        corrections = (saved / "corrections.tsv").read_text(encoding="utf-8")
+        if (("世界苹果 shi'jie'ping'guo " in dictionary) != learned or
+                ("世界苹果" in history) != learned or
+                ("shijiepingguo\t世界苹果" in corrections) != learned):
+            raise AssertionError("inconsistent saved learning data")
+
+    run("terminal-segments")
+    if any((saved / name).exists() for name in ("user.dict", "history", "corrections.tsv")):
+        raise AssertionError("learned a segmented phrase in terminal input")
+    for method in ("forget-key", "forget-menu"):
+        run("learn-segments")
+        check_files(True)
+        config.write_text("Learning=False\n", encoding="utf-8")
+        run("learning-disabled")
+        check_files(True)
+        config.write_text("Learning=True\n", encoding="utf-8")
+        run(method)
+        check_files(False)
+
+
 def run_custom(executable, home, env):
     settings = home / "config/fcitx5/souxin"
     settings.mkdir()
@@ -164,10 +199,10 @@ if __name__ == "__main__":
         for scenario in ("cloud", "stale", "malformed", "disabled", "terminal",
                          "email", "url", "short", "page", "shortcut", "shortcut-prefix",
                          "duplicate", "timeout", "multiple", "invalid-tail", "imported",
-                         "focus-loss", "privacy-change"):
+                         "focus-loss", "privacy-change", "english"):
             with isolated_profile(build_dir) as (home, env):
                 run_cloud(executable, scenario, home, env)
     else:
-        for check in (run_default, run_custom):
+        for check in (run_default, run_custom, run_learning):
             with isolated_profile(build_dir) as (home, env):
                 check(executable, home, env)

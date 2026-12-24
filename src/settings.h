@@ -25,12 +25,15 @@ struct Mappings {
     Mappings();
     void load(const std::filesystem::path &directory);
     bool isPhrasePrefix(const std::string &code) const;
+
+private:
+    bool addMark(const std::string &line);
 };
 
 struct Punctuation {
     bool afterDigit = false;
     std::unordered_set<char> opened;
-    std::string convert(char key, const Mappings &rules, bool chinese, bool smart);
+    std::string convert(char key, const Mappings &rules, bool chinese, bool smart, bool fullWidth);
 };
 
 bool validText(const std::string &str);

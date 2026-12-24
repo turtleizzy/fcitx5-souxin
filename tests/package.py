@@ -22,11 +22,13 @@ def main():
         dynamic = subprocess.check_output(["readelf", "-d", modules[0]], text=True)
         if "RUNPATH" in dynamic or "RPATH" in dynamic:
             raise ValueError("packaged module must resolve system dependencies")
-        for tool in ("souxin-dict", "souxin-cloud"):
+        for tool in ("souxin-dict", "souxin-cloud", "souxin-dict-gui", "souxin-punctuation"):
             path = root / "usr/bin" / tool
             if not os.access(path, os.X_OK):
                 raise ValueError(f"{tool} not installed")
             subprocess.run([path, "--help"], check=True, stdout=subprocess.DEVNULL)
+        if not (root / "usr/share/fcitx5/souxin/punctuation.tsv").is_file():
+            raise ValueError("punctuation defaults not installed")
         units = root / "usr/lib/systemd/user"
         if ("ExecStart=/usr/bin/souxin-cloud serve" not in
                 (units / "souxin-cloud.service").read_text() or

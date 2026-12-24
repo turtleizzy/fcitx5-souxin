@@ -1,0 +1,6 @@
+#pragma once
+
+namespace souxin {
+// Keep the built-in mappings and the editor's “reset” values in sync.
+inline constexpr char defaultPunctuation[] = R"TSV(@SOUXIN_PUNCTUATION@)TSV";
+}

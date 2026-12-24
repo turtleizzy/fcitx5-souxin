@@ -77,6 +77,18 @@ def exercise(server):
         wait_for(lambda: entry.get_text() == "你好，", "wrong space/comma commit")
         keys("s", "h", "i", "2")
         wait_for(lambda: entry.get_text() == "你好，时", "wrong numeric commit")
+        entry.set_text("")
+        keys("Shift_L", "a", "b", "c", "space", "comma")
+        wait_for(lambda: entry.get_text() == "abc ,", "English half width")
+        entry.set_text("")
+        keys("Shift_L", "n", "i", "h", "a", "o", "space")
+        wait_for(lambda: entry.get_text() == "你好", "Chinese")
+        keys("ctrl+period", "comma", "ctrl+period", "comma")
+        wait_for(lambda: entry.get_text() == "你好,，", "English and Chinese punctuation")
+        keys("Shift_L+space", "2", "3", "space", "Shift_L+space", "4")
+        wait_for(lambda: entry.get_text() == "你好,，２３　4", "Full and half width")
+        keys("t", "i", "a", "n", "Shift_L", "q", "i", "space")
+        wait_for(lambda: entry.get_text() == "你好,，２３　4tianqi ", "Commit raw")
         print("GTK 3 + X11 passed:", entry.get_text())
     finally:
         window.destroy()
@@ -116,6 +128,7 @@ def run(build, cloud):
             "[Groups/0/Items/1]\nName=souxin\n[GroupOrder]\n0=Test\n",
             encoding="utf-8",
         )
+        (home / "config/fcitx5/config").write_text("[Hotkey/AltTriggerKeys]\n0=Shift+Shift_R\n")
         env.pop("SKIP_FCITX_PATH")
         env["XDG_DATA_DIRS"] += ":/usr/share"
         env.update(PATH="/usr/bin:/bin", TMPDIR=str(home), GDK_BACKEND="x11",

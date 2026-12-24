@@ -26,6 +26,10 @@ settings() {
         --method org.fcitx.Fcitx.Controller1.GetConfig fcitx://config/addon/souxin
 }
 settings | grep -F "'PageSize': <'5'>" > /dev/null
+settings | grep -F '/souxin-dict-gui' > /dev/null
+settings | grep -F '/souxin-punctuation' > /dev/null
+settings | grep -F "'LeftShiftSwitch': <'True'>" > /dev/null
+settings | grep -F "'FullWidth': <'False'>" > /dev/null
 settings | grep -F "'EnableCloud': <'False'>" > /dev/null
 printf 'PageSize=8\nEnableCloud=True\nCloudCount=1\n' > "$XDG_CONFIG_HOME/fcitx5/conf/souxin.conf"
 "$1" reload

@@ -14,6 +14,7 @@ struct Choice {
     Source source;
     size_t index = 0;
     bool imported = false;
+    bool pinned = false;
 };
 
 class Lexicon {
@@ -26,9 +27,12 @@ public:
     // A completed choice returns text. A partial selection remains in ctx.
     std::optional<std::string> choose(libime::PinyinContext &ctx, const Choice &choice,
                                       bool learn, bool explicitSelection);
+    bool canForget(const libime::PinyinContext &ctx, const Choice &choice) const;
+    void forget(libime::PinyinContext &ctx, const Choice &choice);
     Mappings mappings;
 
 private:
+    bool learnSegments(const libime::PinyinContext &ctx, const std::string &word);
     void remember(const std::string &code, const std::string &word);
     libime::PinyinIME ime_;
     std::deque<std::pair<std::string, std::string>> corrections_;

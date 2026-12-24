@@ -16,6 +16,8 @@ import tempfile
 MAX_BYTES = 32 * 1024 * 1024
 MAX_WORDS = 400_000
 MAX_LENGTH = 64
+PERSONAL = "souxin-personal"
+WEEKLY = "sogou-weekly"
 WEEKLY_URL = "https://pinyin.sogou.com/d/dict/download_cell.php"
 
 
@@ -229,13 +231,17 @@ def main():
                 print(path.stem)
         return
     if args.command == "remove":
+        if args.name == PERSONAL:
+            raise ValueError("请在 souxin-dict-gui 的「个人词条」页逐条删除")
         (directory / filename(args.name)).unlink()
         print(f"已移除 {args.name}")
         return
 
     boost = parse_weight(args.boost)
-    name = "sogou-weekly" if args.command == "update" else (
+    name = WEEKLY if args.command == "update" else (
         args.name if args.name is not None else args.file.stem)
+    if args.command == "import" and name in (PERSONAL, WEEKLY):
+        raise ValueError("该名称用于个人词条或官方新词，请用 --name 另取词库名")
     target = directory / filename(name)
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=directory) as temp:

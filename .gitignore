@@ -36,3 +36,4 @@ history
 .env.*
 *.key
 *.pem
+!data/punctuation.tsv

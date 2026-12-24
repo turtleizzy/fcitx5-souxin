@@ -97,7 +97,7 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(self.provider.query(b"pinyin"), ["拼音", "品音"])
         self.conn.request.assert_called_once_with("POST", "/web_ime/mobile.php", PINYIN, {
             "Content-Type": "application/x-www-form-urlencoded",
-            "User-Agent": "Souxin/0.1.0",
+            "User-Agent": "Souxin/0.2.0",
         })
         self.response.read.assert_called_once_with(relay["LIMIT"] + 1)
 

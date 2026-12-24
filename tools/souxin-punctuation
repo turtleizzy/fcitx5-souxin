@@ -1,0 +1,227 @@
+#!/usr/bin/python3 -I
+"""Edit Souxin punctuation overrides without changing the system-wide mappings."""
+import os
+from pathlib import Path
+import string
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def default_path():
+    source = ROOT / "data/punctuation.tsv"
+    if Path(__file__).resolve().parent.name == "tools" and source.is_file():
+        return source
+    return ROOT / "share/fcitx5/souxin/punctuation.tsv"
+
+
+def user_path():
+    directory = Path(os.environ.get("XDG_CONFIG_HOME", ""))
+    if not directory.is_absolute():
+        directory = Path.home() / ".config"
+    return directory / "fcitx5/souxin/punctuation.tsv"
+
+
+def valid(value):
+    return (0 < len(value.encode()) <= 4096 and
+            all(ord(c) >= 32 and ord(c) != 127 for c in value))
+
+
+def parse(text):
+    entries = {}
+    for number, line in enumerate(text.split("\n"), 1):
+        line = line.removesuffix("\r")
+        if not line or line.startswith("# "):
+            continue
+        parts = line.split("\t")
+        if (len(parts) not in (2, 3) or len(parts[0]) != 1 or
+                parts[0] not in string.punctuation or not all(map(valid, parts[1:]))):
+            raise ValueError(f"第 {number} 行格式错误。请先修正文件，再打开标点管理。")
+        entries[parts[0]] = (parts[1], parts[2] if len(parts) == 3 else "")
+    return entries
+
+
+def read(path):
+    if path.is_symlink():
+        raise ValueError("请直接编辑符号链接指向的文件。")
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return b""
+
+
+class Document:
+    def __init__(self, path):
+        self.path = path
+        self.defaults = parse(default_path().read_text(encoding="utf-8-sig"))
+        self.raw = read(path)
+        self.overrides = parse(self.raw.decode("utf-8-sig"))
+        self.keys = list(self.defaults) + [k for k in string.punctuation if k not in self.defaults]
+
+    def default(self, key):
+        return self.defaults.get(key, (key, ""))
+
+    def save(self, changes):
+        if not changes:
+            return
+        for key, pair in changes.items():
+            if len(key) != 1 or key not in self.keys:
+                raise ValueError("无效按键")
+            if pair is not None and (not valid(pair[0]) or (pair[1] and not valid(pair[1]))):
+                raise ValueError(f"按键 {key} 的输出不能为空或包含控制字符，单项最多 4096 字节。")
+        # Preserve comments and untouched overrides, even when a key is repeated.
+        lines = [s for s in self.raw.decode("utf-8-sig").rstrip("\n").split("\n")
+                 if s.split("\t", 1)[0] not in changes]
+        for key in self.keys:
+            pair = changes.get(key)
+            if pair:
+                lines.append("\t".join([key, pair[0]] + ([pair[1]] if pair[1] else [])))
+        data = ("\n".join(lines).strip("\r\n") + "\n").encode()
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=self.path.parent) as tmp:
+            file = Path(tmp) / "punctuation.tsv"
+            file.write_bytes(data)
+            file.chmod(0o600)
+            if read(self.path) != self.raw:
+                raise ValueError("配置已被其他程序修改。请重新打开标点管理后再试。")
+            file.replace(self.path)
+        self.raw = data
+        self.overrides = parse(data.decode())
+
+
+def reload_engine():
+    try:
+        subprocess.run([Path(__file__).resolve().with_name("souxin-dict"), "reload"],
+                       check=True, timeout=6, capture_output=True)
+    except (OSError, subprocess.SubprocessError):
+        return "已保存。暂时无法连接 Fcitx，重启输入法后生效。"
+    return "已保存，当前组字结束后生效。"
+
+
+def editor(Gtk, doc):
+    window = Gtk.Window(title="搜新拼音 · 标点符号管理")
+    window.set_default_size(570, 530)
+    window.set_titlebar(Gtk.HeaderBar(title="搜新拼音 · 标点符号管理", show_close_button=True))
+    layout = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin=16)
+    window.add(layout)
+    help_text = Gtk.Label(label="中文标点模式下按键替换为左栏内容。填写右栏后，两次按键交替输出。",
+                          xalign=0, wrap=True)
+    layout.pack_start(help_text, False, False, 0)
+    main = Gtk.Grid(column_spacing=14, row_spacing=6, margin=8, hexpand=True)
+    scroll = Gtk.ScrolledWindow()
+    scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+    scroll.set_shadow_type(Gtk.ShadowType.IN)
+    scroll.add(main)
+    layout.pack_start(scroll, True, True, 0)
+    footer = Gtk.Box(spacing=10)
+    layout.pack_start(footer, False, False, 0)
+    reset = Gtk.Button(label="全部还原")
+    note = Gtk.Label(xalign=0, wrap=True)
+    apply = Gtk.Button(label="保存并应用")
+    apply.get_style_context().add_class("suggested-action")
+    footer.pack_start(reset, False, False, 0)
+    footer.pack_start(note, True, True, 0)
+    footer.pack_end(apply, False, False, 0)
+    changes = {}
+    fields = {}
+
+    def update(key, restore=False):
+        first, second, button = fields[key]
+        value = first.get_text(), second.get_text()
+        original = doc.overrides.get(key)
+        if restore or (value == doc.default(key) and value != original):
+            value = None
+        if value == original or (original is None and value == doc.default(key)):
+            changes.pop(key, None)
+        else:
+            changes[key] = value
+        button.set_sensitive(key in doc.overrides or key in changes)
+        apply.set_sensitive(bool(changes))
+        note.set_text(f"{len(changes)} 项未保存" if changes else "")
+
+    def restore(key):
+        for field, text in zip(fields[key], doc.default(key)):
+            field.set_text(text)
+        update(key, True)
+
+    def restore_all(_):
+        for key in fields:
+            restore(key)
+
+    def save(_):
+        try:
+            doc.save(changes)
+        except (OSError, ValueError) as exc:
+            note.set_text(str(exc))
+            return
+        changes.clear()
+        for key in fields:
+            update(key)
+        note.set_text(reload_engine())
+
+    def on_close(*_):
+        if not changes:
+            return False
+        dialog = Gtk.MessageDialog(transient_for=window, modal=True,
+                                   message_type=Gtk.MessageType.QUESTION,
+                                   text="放弃未保存的标点修改？")
+        dialog.add_button("继续编辑", Gtk.ResponseType.CANCEL)
+        dialog.add_button("放弃修改", Gtk.ResponseType.OK)
+        dialog.set_default_response(Gtk.ResponseType.CANCEL)
+        response = dialog.run()
+        dialog.destroy()
+        return response != Gtk.ResponseType.OK
+
+    for col, title in enumerate(["按键", "输出", "交替输出（可空）", ""]):
+        main.attach(Gtk.Label(label=title), col, 0, 1, 1)
+    for row, key in enumerate(doc.keys, 1):
+        main.attach(Gtk.Label(label=key, width_chars=5), 0, row, 1, 1)
+        first, second = Gtk.Entry(), Gtk.Entry()
+        button = Gtk.Button(label="还原")
+        fields[key] = first, second, button
+        values = doc.overrides.get(key, doc.default(key))
+        for col, (field, value) in enumerate(zip((first, second), values), 1):
+            # Accept literal ASCII even while the current mapping is active.
+            field.set_property("im-module", "gtk-im-context-simple")
+            field.set_text(value)
+            field.set_width_chars(10)
+            field.set_hexpand(True)
+            field.set_alignment(.5)
+            field.set_tooltip_text(f"默认输出  {doc.default(key)[col - 1] or '空'}")
+            field.connect("changed", lambda _, k=key: update(k))
+            main.attach(field, col, row, 1, 1)
+        button.connect("clicked", lambda _, k=key: restore(k))
+        main.attach(button, 3, row, 1, 1)
+        update(key)
+    apply.connect("clicked", save)
+    reset.connect("clicked", restore_all)
+    window.connect("delete-event", on_close)
+    return window, fields, apply
+
+
+def main():
+    if sys.argv[1:] == ["--help"]:
+        print("管理搜新拼音中文标点。配置文件位于", user_path())
+        return
+    import gi
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gtk
+
+    try:
+        window, _, _ = editor(Gtk, Document(user_path()))
+    except (OSError, ValueError) as exc:
+        dialog = Gtk.MessageDialog(message_type=Gtk.MessageType.ERROR, buttons=Gtk.ButtonsType.CLOSE,
+                                   text="无法载入标点配置")
+        dialog.format_secondary_text(f"{user_path()}\n{exc}")
+        dialog.run()
+        dialog.destroy()
+        return
+    window.connect("destroy", Gtk.main_quit)
+    window.show_all()
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    main()

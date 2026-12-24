@@ -2,25 +2,40 @@
 #include "lexicon.h"
 
 #include <algorithm>
+#include <utility>
 #include <fcitx-config/iniparser.h>
 #include <fcitx-config/configuration.h>
+#include <fcitx/action.h>
 #include <fcitx/addonfactory.h>
 #include <fcitx/addonmanager.h>
+#include <fcitx/globalconfig.h>
 #include <fcitx/inputcontext.h>
 #include <fcitx/inputcontextmanager.h>
 #include <fcitx/inputcontextproperty.h>
 #include <fcitx/inputmethodengine.h>
 #include <fcitx/inputpanel.h>
 #include <fcitx/instance.h>
+#include <fcitx/statusarea.h>
+#include <fcitx/userinterfacemanager.h>
 
 namespace souxin {
 using namespace fcitx;
 namespace {
 
 FCITX_CONFIGURATION(Settings,
+    ExternalOption dictionaryEditor{this, "DictionaryManager", "个人词条和细胞词库",
+                                    SOUXIN_BINDIR "/souxin-dict-gui"};
+    ExternalOption punctuationEditor{this, "PunctuationEditor", "标点符号管理",
+                                     SOUXIN_BINDIR "/souxin-punctuation"};
     Option<int, IntConstrain> pageSize{this, "PageSize", "每页候选数", 5, IntConstrain(3, 9)};
     Option<bool> learning{this, "Learning", "学习选词和组词", true};
-    Option<bool> punctuation{this, "ChinesePunctuation", "中文标点", true};
+    Option<bool> shift{this, "LeftShiftSwitch", "轻按左 Shift 切换中英文（全局快捷键优先）", true};
+    Option<bool> fullWidth{this, "FullWidth", "默认使用全角字符", false};
+    KeyListOption widthKeys{this, "FullWidthKeys", "切换全半角",
+        {Key(FcitxKey_space, KeyState::Shift)}, KeyListConstrain()};
+    Option<bool> punctuation{this, "ChinesePunctuation", "中文模式默认使用中文标点", true};
+    KeyListOption punctuationKeys{this, "PunctuationKeys", "切换中英文标点",
+        {Key(FcitxKey_period, KeyState::Ctrl)}, KeyListConstrain()};
     Option<bool> decimal{this, "SmartDecimal", "数字后保留英文小数点", true};
     Option<bool> cloud{this, "EnableCloud", "向搜狗发送当前拼音获取云候选（实验性，需启动 souxin-cloud）", false};
     Option<int, IntConstrain> cloudCount{this, "CloudCount", "最多显示几条云候选", 3, IntConstrain(1, 3)};
@@ -40,19 +55,57 @@ bool allowPersonalData(InputContext *ic) {
 }
 
 struct State final : InputContextProperty {
-    explicit State(libime::PinyinIME *ime) : ctx(ime) { ctx.setMaxSize(96); }
+    State(libime::PinyinIME *ime, const Settings &settings)
+        : ctx(ime), fullWidth(*settings.fullWidth), chinesePunctuation(*settings.punctuation) {
+        ctx.setMaxSize(96);
+    }
     libime::PinyinContext ctx;
     Punctuation punctuation;
     CloudRequest request;
     uint64_t revision = 0;
     bool navigated = false;
+    uint64_t shiftPressed = 0;
+    bool english = false;
+    bool fullWidth;
+    bool chinesePunctuation;
 };
+
+// Keep the hotkey and status-area command on the same per-context state.
+class ModeAction final : public Action {
+public:
+    using Flag = bool State::*;
+    using Handler = std::function<void(InputContext *, Flag)>;
+    ModeAction(Flag flag, const char *off, const char *on, const char *offIcon, const char *onIcon)
+        : flag_(flag), texts_{off, on}, icons_{offIcon, onIcon} { setCheckable(true); }
+    bool isChecked(InputContext *ic) const override {
+        auto *state = ic ? ic->propertyAs<State>("souxin") : nullptr;
+        return state && state->*flag_;
+    }
+    std::string shortText(InputContext *ic) const override { return texts_[isChecked(ic)]; }
+    std::string icon(InputContext *ic) const override { return icons_[isChecked(ic)]; }
+    void activate(InputContext *ic) override { if (ic) toggle(ic, flag_); }
+    Handler toggle;
+
+private:
+    Flag flag_;
+    const char *texts_[2];
+    const char *icons_[2];
+};
+
+bool globalShortcut(const GlobalConfig &config, const Key &key) {
+    return key.checkKeyList(config.triggerKeys()) || key.checkKeyList(config.altTriggerKeys()) ||
+           key.checkKeyList(config.activateKeys()) || key.checkKeyList(config.deactivateKeys()) ||
+           key.checkKeyList(config.enumerateForwardKeys()) || key.checkKeyList(config.enumerateBackwardKeys()) ||
+           key.checkKeyList(config.enumerateGroupForwardKeys()) ||
+           key.checkKeyList(config.enumerateGroupBackwardKeys()) ||
+           key.checkKeyList(config.togglePreeditKeys());
+}
 
 class Candidate final : public CandidateWord {
 public:
-    using Callback = std::function<void(InputContext *, bool)>;
+    using Callback = std::function<void(InputContext *, Choice, bool)>;
     Candidate(const Choice &choice, Callback choose)
-        : CandidateWord(Text(choice.text)), choose_(std::move(choose)) {
+        : CandidateWord(Text(choice.text)), choice_(choice), choose_(std::move(choose)) {
         if (choice.source == Source::Cloud) setComment(Text("☁"));
         if (choice.source == Source::Phrase) setComment(Text("短语"));
     }
@@ -60,18 +113,64 @@ public:
     void pick(InputContext *ic, bool deliberate) const {
         // Selection can replace the panel that owns this candidate.
         auto callback = choose_;
-        callback(ic, deliberate);
+        callback(ic, choice_, deliberate);
     }
+    const Choice &choice() const { return choice_; }
 private:
+    Choice choice_;
     Callback choose_;
 };
 
-class Engine final : public InputMethodEngine {
+// Both Ctrl+digit and the Fcitx candidate context menu call the same action.
+class ForgetAction final : public ActionableCandidateList {
+public:
+    static constexpr int id = 1;
+    using Callback = std::function<bool(const Choice &, bool)>;
+    ForgetAction(const CandidateList &list, Callback callback)
+        : list_(list), callback_(std::move(callback)) {}
+    bool hasAction(const CandidateWord &word) const override {
+        auto *item = dynamic_cast<const Candidate *>(&word);
+        return item && callback_(item->choice(), false);
+    }
+    std::vector<CandidateAction> candidateActions(const CandidateWord &word) const override {
+        if (!hasAction(word)) return {};
+        CandidateAction action;
+        action.setId(id);
+        action.setText("忘记此词的学习记录");
+        return {action};
+    }
+    void triggerAction(const CandidateWord &word, int action) override {
+        auto *item = dynamic_cast<const Candidate *>(&word);
+        if (action != id || !item) return;
+        // An open menu may outlive its page.
+        for (int i = 0; i < list_.size(); ++i) {
+            if (&list_.candidate(i) != item) continue;
+            auto callback = callback_;
+            callback(item->choice(), true);
+            return;
+        }
+    }
+private:
+    const CandidateList &list_;
+    Callback callback_;
+};
+
+class Engine final : public InputMethodEngineV2 {
 public:
     explicit Engine(Instance *instance)
-        : instance_(instance), factory_([this](InputContext &) { return new State(lexicon_.ime()); }) {
+        : instance_(instance), factory_([this](InputContext &) {
+            return new State(lexicon_.ime(), config_);
+        }) {
         readAsIni(config_, configPath);
         instance_->inputContextManager().registerProperty("souxin", &factory_);
+        auto addAction = [this](ModeAction &action, const char *name) {
+            action.toggle = [this](InputContext *ic, ModeAction::Flag flag) { toggle(ic, flag); };
+            action.registerAction(name, &instance_->userInterfaceManager());
+        };
+        addAction(language_, "souxin-language");
+        addAction(width_, "souxin-width");
+        addAction(punctuation_, "souxin-punctuation");
+        updateHotkeys();
         capabilityWatcher_ = instance_->watchEvent<EventType::InputContextCapabilityAboutToChange>(
             EventWatcherPhase::PreInputMethod, [this](CapabilityAboutToChangeEvent &event) {
                 const CapabilityFlags fields{CapabilityFlag::PasswordOrSensitive,
@@ -80,6 +179,7 @@ public:
                 if (!((event.oldFlags() ^ event.newFlags()) & fields)) return;
                 auto *ic = event.inputContext();
                 auto &s = *ic->propertyFor(&factory_);
+                s.shiftPressed = 0;
                 // Some frontends reuse one context for fields with different
                 // privacy flags. Drop preedit before Fcitx switches fields.
                 if (!s.ctx.empty()) clear(ic, s);
@@ -92,42 +192,137 @@ public:
 
     const Configuration *getConfig() const override { return &config_; }
     void setConfig(const RawConfig &raw) override {
-        config_.load(raw, true);
-        safeSaveAsIni(config_, configPath);
-        refresh();
+        reconfigure([&] {
+            config_.load(raw, true);
+            safeSaveAsIni(config_, configPath);
+        });
     }
     void reloadConfig() override {
-        readAsIni(config_, configPath);
-        refresh();
+        reconfigure([&] { readAsIni(config_, configPath); });
     }
     void save() override { lexicon_.save(); }
+    void activate(const InputMethodEntry &, InputContextEvent &event) override {
+        auto &area = event.inputContext()->statusArea();
+        area.addAction(StatusGroup::InputMethod, &language_);
+        area.addAction(StatusGroup::InputMethod, &width_);
+        area.addAction(StatusGroup::InputMethod, &punctuation_);
+    }
+    std::string subModeLabelImpl(const InputMethodEntry &, InputContext &ic) override {
+        return ic.propertyFor(&factory_)->english ? "英" : "新";
+    }
+    std::string subModeIconImpl(const InputMethodEntry &, InputContext &ic) override {
+        return language_.icon(&ic);
+    }
+    std::string subMode(const InputMethodEntry &, InputContext &ic) override {
+        return modeText(&ic);
+    }
     void reset(const InputMethodEntry &, InputContextEvent &event) override {
         auto *ic = event.inputContext();
         clear(ic, *ic->propertyFor(&factory_));
     }
 
     void keyEvent(const InputMethodEntry &, KeyEvent &event) override {
-        if (event.isRelease()) return;
         auto *ic = event.inputContext();
         auto &s = *ic->propertyFor(&factory_);
+        auto pressed = std::exchange(s.shiftPressed, 0);
         if (privateInput(ic)) {
             if (!s.ctx.empty()) clear(ic, s);
             return;
         }
         auto key = event.key();
-        if (key.isModifier()) return;
+        const auto &global = instance_->globalConfig();
+        if (key.sym() == FcitxKey_Shift_L && *config_.shift &&
+            !(key.states() & KeyState::SimpleMask).unset(KeyState::Shift) &&
+            !globalShortcut(global, key)) {
+            // Forward both halves of the modifier to the application. Any
+            // intervening key event, including another modifier, disarms it.
+            if (event.isRelease()) {
+                if (pressed && global.checkModifierOnlyKeyTimeout(pressed)) language_.activate(ic);
+            } else if (!event.rawKey().states().test(KeyState::Repeat)) {
+                s.shiftPressed = now(CLOCK_MONOTONIC);
+            }
+            return;
+        }
+        if (event.isRelease() || key.isModifier()) return;
+        auto raw = event.rawKey();
+        Key shortcut(raw.sym(), raw.states() & KeyState::SimpleMask, raw.code());
+        bool widthKey = shortcut.checkKeyList(*config_.widthKeys);
+        if (widthKey || (!s.english && shortcut.checkKeyList(*config_.punctuationKeys))) {
+            if (globalShortcut(global, key)) return;
+            if (!raw.states().test(KeyState::Repeat))
+                (widthKey ? width_ : punctuation_).activate(ic);
+            event.filterAndAccept();
+            return;
+        }
         auto modifiers = key.states() & KeyState::SimpleMask;
-        if (modifiers.unset(KeyState::Shift)) return;
+        if (modifiers == KeyState::Ctrl && !s.ctx.empty() &&
+            key.sym() >= FcitxKey_1 && key.sym() <= FcitxKey_9) {
+            if (globalShortcut(global, key)) return;
+            int index = key.sym() - FcitxKey_1;
+            auto list = ic->inputPanel().candidateList();
+            auto *actions = list ? dynamic_cast<ForgetAction *>(list->toActionable()) : nullptr;
+            if (actions && index < list->size() && actions->hasAction(list->candidate(index))) {
+                if (!raw.states().test(KeyState::Repeat))
+                    actions->triggerAction(list->candidate(index), ForgetAction::id);
+                event.filterAndAccept();
+            }
+            return;
+        }
+        if (modifiers.unset(KeyState::Shift) || key.check(FcitxKey_space, KeyState::Shift)) return;
+        if (s.english && !s.fullWidth) return;
         if (handle(ic, s, key)) event.filterAndAccept();
     }
 
 private:
-    void refresh() {
+    void updateHotkeys() {
+        const Key left(FcitxKey_Shift_L);
+        language_.setHotkey(*config_.shift && !globalShortcut(instance_->globalConfig(), left)
+                            ? KeyList{left} : KeyList{});
+        width_.setHotkey(*config_.widthKeys);
+        punctuation_.setHotkey(*config_.punctuationKeys);
+    }
+
+    std::string modeText(InputContext *ic) const {
+        auto text = language_.shortText(ic) + " · " + width_.shortText(ic);
+        if (!language_.isChecked(ic)) text += " · " + punctuation_.shortText(ic);
+        return text;
+    }
+
+    void toggle(InputContext *ic, ModeAction::Flag flag) {
+        if (!ic->hasFocus() || privateInput(ic) || instance_->inputMethod(ic) != "souxin") return;
+        auto &s = *ic->propertyFor(&factory_);
+        s.shiftPressed = 0;
+        s.*flag = !(s.*flag);
+        s.punctuation = {};
+        if (flag == &State::english) {
+            s.ctx.clearContextWords();
+            if (!s.ctx.empty()) commit(ic, s, s.ctx.selectedSentence() +
+                s.ctx.userInput().substr(s.ctx.selectedLength()));
+        }
+        ic->updateUserInterface(UserInterfaceComponent::StatusArea);
+        if (s.ctx.empty() && instance_->globalConfig().showInputMethodInformation())
+            instance_->showCustomInputMethodInformation(ic, modeText(ic));
+    }
+
+    void reconfigure(auto apply) {
+        const bool width = *config_.fullWidth, punct = *config_.punctuation;
+        apply();
+        updateHotkeys();
+        refresh(width != *config_.fullWidth, punct != *config_.punctuation);
+    }
+
+    void refresh(bool resetWidth = false, bool resetPunctuation = false) {
         // Never change libime's tries underneath a partial selection. Give
         // already visible candidates their old meaning through commit/reset.
         pendingReload_ = false;
-        instance_->inputContextManager().foreach([this](InputContext *ic) {
+        instance_->inputContextManager().foreach([=, this](InputContext *ic) {
             auto &s = *ic->propertyFor(&factory_);
+            if (resetWidth) s.fullWidth = *config_.fullWidth;
+            if (resetPunctuation) s.chinesePunctuation = *config_.punctuation;
+            if (resetWidth || resetPunctuation) {
+                s.punctuation = {};
+                ic->updateUserInterface(UserInterfaceComponent::StatusArea);
+            }
             if (!s.ctx.empty()) {
                 pendingReload_ = true;
                 s.request.cancel();
@@ -140,6 +335,7 @@ private:
     }
 
     void clear(InputContext *ic, State &s) {
+        s.shiftPressed = 0;
         s.ctx.clear();
         s.ctx.clearContextWords();
         s.punctuation = {};
@@ -155,7 +351,7 @@ private:
     std::unique_ptr<Candidate> makeCandidate(InputContext *owner, State &s,
                                                const Choice &choice) {
         return std::make_unique<Candidate>(choice,
-            [this, owner, rev = s.revision, choice](InputContext *ic, bool deliberate) {
+            [this, owner, rev = s.revision](InputContext *ic, Choice choice, bool deliberate) {
                 if (ic != owner || !ic->hasFocus() || privateInput(ic)) return;
                 auto &state = *ic->propertyFor(&factory_);
                 if (state.revision != rev || state.ctx.empty()) return;
@@ -176,10 +372,10 @@ private:
 
     void requestCloud(InputContext *ic, State &s, int slot) {
         const auto &ctx = s.ctx;
-        if (!*config_.cloud || !allowPersonalData(ic) || ctx.selectedLength() ||
+        if (!*config_.cloud || s.english || !allowPersonalData(ic) || ctx.selectedLength() ||
             ctx.cursor() != ctx.size() || lexicon_.mappings.isPhrasePrefix(ctx.userInput())) return;
         auto valid = [this, ic, &s, revision = s.revision] {
-            if (!*config_.cloud || s.revision != revision || s.navigated ||
+            if (!*config_.cloud || s.english || s.revision != revision || s.navigated ||
                 !ic->hasFocus() || !allowPersonalData(ic) || instance_->inputMethod(ic) != "souxin")
                 return false;
             auto list = ic->inputPanel().candidateList();
@@ -211,7 +407,7 @@ private:
             });
     }
 
-    void render(InputContext *ic, State &s) {
+    void render(InputContext *ic, State &s, bool queryCloud = true) {
         s.request.cancel();
         ++s.revision;
         s.navigated = false;
@@ -233,10 +429,27 @@ private:
                 list->setCursorPositionAfterPaging(CursorPositionAfterPaging::ResetToFirst);
                 for (const auto &choice : choices) list->append(makeCandidate(ic, s, choice));
                 list->setGlobalCursorIndex(0);
+                if (*config_.learning && allowPersonalData(ic)) {
+                    list->setActionableImpl(std::make_unique<ForgetAction>(*list,
+                        [this, owner = ic->watch(), rev = s.revision](const Choice &item, bool apply) {
+                            auto *ic = owner.get();
+                            if (!ic || !ic->hasFocus() || !*config_.learning ||
+                                !allowPersonalData(ic) || instance_->inputMethod(ic) != "souxin")
+                                return false;
+                            auto &s = *ic->propertyFor(&factory_);
+                            if (s.revision != rev || !lexicon_.canForget(s.ctx, item)) return false;
+                            if (apply) {
+                                lexicon_.forget(s.ctx, item);
+                                render(ic, s, false);
+                            }
+                            return true;
+                        }));
+                }
                 panel.setCandidateList(std::move(list));
                 // A slower network response must not displace an exact
                 // dictionary match that we deliberately reserved at #2.
-                requestCloud(ic, s, choices.size() >= 2 && choices[1].imported ? 2 : 1);
+                if (queryCloud)
+                    requestCloud(ic, s, choices.size() >= 2 && choices[1].imported ? 2 : 1);
             }
         } else {
             if (pendingReload_) refresh();
@@ -292,7 +505,7 @@ private:
         auto sym = key.sym();
         auto ch = Key::keySymToUnicode(sym);
         bool composing = !ctx.empty();
-        if ((ch >= 'a' && ch <= 'z') ||
+        if ((!s.english && ch >= 'a' && ch <= 'z') ||
             (ch == '\'' && composing && ctx.cursor() > ctx.selectedLength() &&
              ctx.userInput()[ctx.cursor() - 1] != '\'')) {
             s.punctuation.afterDigit = false;
@@ -349,7 +562,7 @@ private:
             render(ic, s);
             return true;
         }
-        if (ch >= 0x21 && ch <= 0x7e)
+        if (ch >= 0x20 && ch <= 0x7e)
             return punctuation(ic, s, static_cast<char>(ch), false);
         s.punctuation.afterDigit = false;
         ctx.clearContextWords();
@@ -358,7 +571,8 @@ private:
 
     bool punctuation(InputContext *ic, State &s, char ch, bool force) {
         s.ctx.clearContextWords();
-        auto output = s.punctuation.convert(ch, lexicon_.mappings, *config_.punctuation, *config_.decimal);
+        auto output = s.punctuation.convert(ch, lexicon_.mappings, !s.english && s.chinesePunctuation,
+                                            *config_.decimal, s.fullWidth);
         s.punctuation.afterDigit = ch >= '0' && ch <= '9';
         if (!force && output == std::string(1, ch)) return false;
         ic->commitString(output);
@@ -370,6 +584,11 @@ private:
     Lexicon lexicon_;
     bool pendingReload_ = false;
     FactoryFor<State> factory_;
+    ModeAction language_{&State::english, "中文", "英文", "fcitx-pinyin", "input-keyboard"};
+    ModeAction width_{&State::fullWidth, "半角", "全角",
+                      "fcitx-fullwidth-inactive", "fcitx-fullwidth-active"};
+    ModeAction punctuation_{&State::chinesePunctuation, "英文标点", "中文标点",
+                            "fcitx-punc-inactive", "fcitx-punc-active"};
     std::unique_ptr<HandlerTableEntry<EventHandler>> capabilityWatcher_;
 };
 } // namespace

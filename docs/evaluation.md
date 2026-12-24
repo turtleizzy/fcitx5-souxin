@@ -2,7 +2,7 @@
 
 2026-12-24，在 Linux Mint 27 amd64 的 Fcitx 5.1.25、fcitx5-pinyin 5.1.16 和 libime 1.1.18 上测试。通过临时 HOME、独立输入法配置和无头客户端加载真实插件。逐字母派发按下和释放，读取候选文本，清空后再试下一条。每组使用新进程，不学习测试集，未连接外网云服务。系统组的用户词库为空，不能代表用户日常使用的个性化配置。
 
-## 离线测试结果
+## 0.1.0 离线测试结果
 
 | 测试组 | 样本 | 首选 | 前二 | 前五 |
 | --- | ---: | ---: | ---: | ---: |
@@ -34,11 +34,13 @@
 
 复核命令见 [README](../README.md)。未使用个人输入记录。另有[联网实测](cloud.md)，记录了 Linux 插件经 HTTPS 收到的文字、时延和按键上屏结果，未对两端长期返回率进行比较。
 
-## 插件与应用验证
+## 0.2.0 插件与应用验证
 
-- `ctest --test-dir build --output-on-failure` 的插件集成、模拟候选服务、词库、云协议四组均通过。另在 AddressSanitizer 和 UndefinedBehaviorSanitizer 构建中运行两组插件测试，均通过。内存检查只覆盖实际经过的代码路径。
-- `python3 tests/reload.py` 在独立 D-Bus 会话运行真实 Fcitx 进程，确认 `souxin-dict reload` 将 PageSize 从 5 重载为 8，并重载云开关和数量。只重载全局配置的 `fcitx5-remote -r` 在这台机器上没有重载插件。
-- `python3 tests/package.py build/deb/fcitx5-souxin_0.1.0_amd64.deb` 解包并从暂存目录加载二进制，验证没有指向私有构建目录的运行时搜索路径，测试选词、重启后的学习和自定义配置。
-- `python3 -B tests/gtk_smoke.py build` 在私有 Xvfb、D-Bus 和临时 HOME 下启动 Fcitx 与 GTK 3 输入框，验证实际的插件加载路径。合成按键 `nihao` 后看到预编辑串，空格、逗号、`shi`、数字 2 后输入框内容为“你好，时”。连续三次通过。依赖 Xvfb、xauth、xdotool、dbus-run-session、gdbus、pkg-config、python3-gi、gir1.2-gtk-3.0 和 fcitx5-frontend-gtk3。
+- `ctest --test-dir build --output-on-failure` 的插件集成、模拟候选服务、词库、图形词库管理、标点管理、云协议六组均通过。另在 AddressSanitizer 和 UndefinedBehaviorSanitizer 构建中运行两组插件测试，均通过。内存检查只覆盖实际经过的代码路径。
+- 组词测试分步选出“世界”和“苹果”，重启后用 `sjpg` 命中“世界苹果”。分别验证 Ctrl + 数字与候选菜单的忘词操作，并回读用户词典、历史和纠正记录。
+- `python3 -B tests/editor_smoke.py --deb build/deb/fcitx5-souxin_0.2.0_amd64.deb` 在 Xvfb 中测试安装包内的 GTK 界面。用合成词条验证添加、搜索和删除，修改逗号与成对引号，再还原逗号。此项模拟重载通知，实际 D-Bus 重载另测。
+- `python3 tests/reload.py` 在独立 D-Bus 会话运行真实 Fcitx 进程，确认 `souxin-dict reload` 将 PageSize 从 5 重载为 8，并重载云开关和数量，同时检查两个管理器的配置入口。只重载全局配置的 `fcitx5-remote -r` 在这台机器上没有重载插件。
+- `python3 tests/package.py build/deb/fcitx5-souxin_0.2.0_amd64.deb` 解包并从暂存目录加载二进制，验证没有指向私有构建目录的运行时搜索路径，测试选词、重启后的学习和自定义配置。
+- `python3 -B tests/gtk_smoke.py build` 在私有 Xvfb、D-Bus 和临时 HOME 下启动 Fcitx 与 GTK 3 输入框，验证实际的插件加载路径。合成按键 `nihao` 后看到预编辑串，空格、逗号、`shi`、数字 2 后输入框内容为“你好，时”。继续检查左 Shift 切换与组合键、全角数字和空格、中英文逗号，以及组字时切换英文。依赖 Xvfb、xauth、xdotool、dbus-run-session、gdbus、pkg-config、python3-gi、gir1.2-gtk-3.0 和 fcitx5-frontend-gtk3。
 - `python3 -B tests/gtk_smoke.py build --cloud` 在另一套独立会话中验证真实联网输入。用户级套接字激活使用临时的 `systemd-socket-activate`，没有在真实用户会话启用服务。
 - 未覆盖 Qt、Electron、Wayland 和跨程序长期使用。
