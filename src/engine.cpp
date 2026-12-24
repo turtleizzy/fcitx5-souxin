@@ -171,8 +171,10 @@ public:
         addAction(width_, "souxin-width");
         addAction(punctuation_, "souxin-punctuation");
         updateHotkeys();
-        capabilityWatcher_ = instance_->watchEvent<EventType::InputContextCapabilityAboutToChange>(
-            EventWatcherPhase::PreInputMethod, [this](CapabilityAboutToChangeEvent &event) {
+        capabilityWatcher_ = instance_->watchEvent(
+            EventType::InputContextCapabilityAboutToChange, EventWatcherPhase::PreInputMethod,
+            [this](Event &raw) {
+                auto &event = static_cast<CapabilityAboutToChangeEvent &>(raw);
                 const CapabilityFlags fields{CapabilityFlag::PasswordOrSensitive,
                     CapabilityFlag::Disable, CapabilityFlag::Email, CapabilityFlag::Url,
                     CapabilityFlag::Terminal};

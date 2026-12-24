@@ -102,7 +102,7 @@ class Store:
         target = self.check(name, expected)
         with tempfile.TemporaryDirectory(dir=self.root) as tmp:
             work = Path(tmp)
-            build(work)
+            output = build(work)
             binary = work / target.name
             # A download or compilation can take a while. Recheck the exact
             # file the user approved, then publish on the same filesystem.
@@ -111,6 +111,8 @@ class Store:
                 os.link(binary, target)  # never clobber a newly created file
             else:
                 binary.replace(target)
+            # Forward importer notices, excluding its final temporary path.
+            return "".join(output.splitlines()[:-1]) if output else ""
 
     def save_words(self, words, expected):
         if not words:
@@ -132,11 +134,11 @@ class Store:
     def import_file(self, path, name, boost, expected=None):
         if name in (PERSONAL, WEEKLY):
             raise ValueError("该名称用于个人词条或官方新词，请另取词库名。")
-        self._install(name, expected, lambda work: self.cli(
+        return self._install(name, expected, lambda work: self.cli(
             "import", Path(path).absolute(), "--name", name, "--boost", boost, directory=work))
 
     def update(self, boost, expected=None):
-        self._install(WEEKLY, expected, lambda work: self.cli(
+        return self._install(WEEKLY, expected, lambda work: self.cli(
             "update", "--boost", boost, directory=work))
 
     def _remove(self, name, expected):
@@ -287,8 +289,7 @@ class Manager:
             if action or reload:
                 try:
                     if action:
-                        action()
-                    notice = "更改已保存。" if action else ""
+                        notice = "更改已保存。" + (action() or "")
                     notice += self.store.reload()
                 except Exception as exc:
                     error = str(exc)

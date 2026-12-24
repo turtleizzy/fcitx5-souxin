@@ -179,16 +179,43 @@ def load(source, boost):
     return count, entries
 
 
-def compile_and_verify(entries, work):
-    text, binary, dump = work / "source", work / "binary", work / "dump"
-    with text.open("w", encoding="utf-8") as stream:
-        for (word, pinyin), (weight, _) in entries.items():
-            stream.write(f"{word} {pinyin} {weight}\n")
-    # libime_pinyindict may report success even after dropping illegal pinyin.
-    # Read back the generated file, checking every key and float32 score.
+def compile_and_dump(text):
+    binary = text.with_suffix(".dict")
+    dump = text.with_suffix(".dump")
+    # libime_pinyindict can return success even when it dropped some entries.
     for args in ([text, binary], ["-d", binary, dump]):
         subprocess.run(["libime_pinyindict", *args], check=True, timeout=120,
                        stderr=subprocess.DEVNULL)
+    return binary, dump
+
+
+def filter_scel_letters(entries, work):
+    # Probe the actual installed compiler. Older versions lack Latin syllables
+    # and would otherwise reject a whole weekly SCEL over a few mixed words.
+    mixed = [key for key in entries if re.search("[A-Z]", key[1])]
+    if not mixed:
+        return 0
+    probe = work / "probe"
+    probe.write_text("人 ren 0\nX光 X'guang 0\n", encoding="utf-8")
+    _, dump = compile_and_dump(probe)
+    words = {line.split()[0] for line in dump.read_text(encoding="utf-8").splitlines()}
+    if "人" not in words:
+        raise ValueError("无法验证 libime 拼音词库编译器")
+    if "X光" in words:
+        return 0
+    if len(mixed) == len(entries):
+        raise ValueError("当前 libime 不支持字母音节，没有可导入的词条")
+    for key in mixed:
+        del entries[key]
+    return len(mixed)
+
+
+def compile_and_verify(entries, work):
+    text = work / "source"
+    with text.open("w", encoding="utf-8") as stream:
+        for (word, pinyin), (weight, _) in entries.items():
+            stream.write(f"{word} {pinyin} {weight}\n")
+    binary, dump = compile_and_dump(text)
     with dump.open(encoding="utf-8") as stream:
         for line in stream:
             word, pinyin, value = line.split()
@@ -253,10 +280,13 @@ def main():
             source = args.file
         count, entries = load(source, boost)
         unique = len(entries)
+        skipped = filter_scel_letters(entries, work) if source.suffix.lower() == ".scel" else 0
         binary = compile_and_verify(entries, work)
         binary.chmod(0o600)
         binary.replace(target)
-    print(f"已写入 {target}，共 {unique} 条，合并重复 {count - unique} 条")
+    if skipped:
+        print(f"当前 libime 不支持字母音节，跳过 {skipped} 条混合词。")
+    print(f"已写入 {target}，共 {unique - skipped} 条，合并重复 {count - unique} 条")
 
 
 if __name__ == "__main__":

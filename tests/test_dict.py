@@ -91,11 +91,23 @@ class DictionaryTest(unittest.TestCase):
     def test_scel_directory_override_and_remove(self):
         self.scel.write_bytes(synthetic_scel())
         args = ["--directory", self.root / "other"]
-        self.cli(*args, "import", self.scel, "--name", "工程术语", "--boost", "-0.5")
+        result = self.cli(*args, "import", self.scel, "--name", "工程术语", "--boost", "-0.5")
         target = self.root / "other/工程术语.dict"
-        self.assertEqual(self.dump(target), {
-            "结构 jie'gou -0.5", "解构 jie'gou -0.5", "X光 X'guang -0.5",
-        })
+        expected = {"结构 jie'gou -0.5", "解构 jie'gou -0.5"}
+        # Independently compile the Latin entry. Only SCEL may skip it.
+        self.tsv.write_text("X光\tX guang\t-0.5\n", encoding="utf-8")
+        raw = self.root / "mixed.txt"
+        raw.write_text("结构 jie'gou -0.5\nX光 X'guang -0.5\n", encoding="utf-8")
+        binary = self.root / "mixed.dict"
+        subprocess.run(["libime_pinyindict", raw, binary], check=True, stderr=subprocess.DEVNULL)
+        supported = "X光 X'guang -0.5" in self.dump(binary)
+        if supported:
+            expected.add("X光 X'guang -0.5")
+            self.assertNotIn("跳过", result.stdout)
+        else:
+            self.assertIn("跳过 1 条", result.stdout)
+        self.assertEqual(self.dump(target), expected)
+        self.cli("--directory", self.root / "text", "import", self.tsv, ok=supported)
         self.assertEqual(self.cli("list").stdout, "")
         self.assertEqual(self.cli(*args, "list").stdout, "工程术语\n")
         self.cli(*args, "remove", "工程术语")
