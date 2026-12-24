@@ -17,7 +17,7 @@ def run(build):
         env["FCITX_ADDON_DIRS"] += f":/usr/lib/{triplet}/fcitx5"
         code = r"""
 set -eu
-fcitx5 --disable=all --enable=keyboard,dbus,souxin -k &
+fcitx5 --disable=all --enable=keyboard,dbus,souxin --keep &
 pid=$!
 trap 'kill "$pid" 2>/dev/null || true' EXIT
 gdbus wait --session --timeout 5 org.fcitx.Fcitx5

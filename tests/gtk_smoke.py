@@ -102,7 +102,7 @@ def session():
             or not os.environ.get("DBUS_SESSION_BUS_ADDRESS")):
         raise RuntimeError("missing isolated Xvfb or D-Bus session")
     addons = "keyboard,dbus,dbusfrontend,classicui,xcb,souxin"
-    server = subprocess.Popen(["fcitx5", "-k", "--disable=all",
+    server = subprocess.Popen(["fcitx5", "--keep", "--disable=all",
                                f"--enable={addons}", "--ui=classicui"])
     try:
         command("gdbus", "wait", "--session", "--timeout", "4", "org.fcitx.Fcitx5")
