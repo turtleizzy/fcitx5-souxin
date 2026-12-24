@@ -1,0 +1,38 @@
+# Build trees, locally extracted dependencies and packaging outputs
+/build*/
+/.deps/
+/dist/
+/.cache/
+__pycache__/
+*.py[cod]
+*.deb
+*.so
+*.o
+*.tar.gz
+
+# Upstream installers, private test runs and local analysis
+/vendor/
+/tools/windows/
+/docs/windows-probe.md
+/docs/linux-cloud-check.md
+/docs/desktop-analysis.md
+/tests/probe_replay.py
+*.exe
+*.zip
+*.log
+*.json
+
+# Personal dictionaries, typed text and credentials
+*.scel
+*.dict
+*.bin
+*.tsv
+!examples/words.tsv
+!examples/phrases.tsv
+!examples/punctuation.tsv
+!tests/everyday.tsv
+history
+.env
+.env.*
+*.key
+*.pem

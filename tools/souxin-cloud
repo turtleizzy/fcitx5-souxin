@@ -1,0 +1,211 @@
+#!/usr/bin/python3 -I
+"""Opt-in, local Souxin relay for the Sogou mobile web IME. No disk cache."""
+import argparse
+from contextlib import contextmanager
+from functools import reduce
+import http.client
+from operator import xor
+import os
+from pathlib import Path
+import re
+import select
+import signal
+import socket
+import ssl
+import stat
+import struct
+import sys
+import time
+
+HOST = "shouji.sogou.com"
+PATH = "/web_ime/mobile.php"
+SOCKET = "souxin-sogou.sock"
+LIMIT = 16384
+CODE = re.compile(rb"[a-z]{6,64}")
+HAN = re.compile(r"[\u3007\u3400-\u9fff\U00020000-\U000323af]{1,64}")
+
+
+def request_body(code):
+    """Frame a single lowercase spelling. Wire format references in docs/cloud.md."""
+    if not CODE.fullmatch(code):
+        raise ValueError("invalid spelling")
+    size = len(code)
+    data = struct.pack("<HB4xBB", size + 10, 5, 1, size) + code
+    return data + bytes([reduce(xor, data)])
+
+
+def decode_packet(packet, length):
+    """Keep up to three whole-input candidates. Reject bad frames as a unit."""
+    if (not 20 <= len(packet) <= LIMIT or
+            struct.unpack_from("<HB", packet) != (len(packet) - 2, 5)):
+        raise ValueError("unexpected frame")
+    count, = struct.unpack_from("<H", packet, 18)
+    if count > 32:
+        raise ValueError("too many records")
+    pos = 20
+
+    def field():
+        nonlocal pos
+        if pos + 2 > len(packet):
+            raise ValueError("truncated length")
+        size, = struct.unpack_from("<H", packet, pos)
+        pos += 2
+        if size % 2 or pos + size > len(packet):
+            raise ValueError("invalid field size")
+        pos += size
+        return packet[pos-size:pos]
+
+    result = []
+    for _ in range(count):
+        word = field().decode("utf-16-le")
+        ids, boundaries = field(), field()
+        if pos >= len(packet):
+            raise ValueError("truncated record")
+        kind = packet[pos]
+        pos += 1
+        if len(result) == 3 or kind not in (1, 2) or not HAN.fullmatch(word) or word in result:
+            continue
+        # Suffix predictions can have more characters than input syllables.
+        if len(ids) != len(boundaries) or len(boundaries) != 2 * len(word):
+            continue
+        ends = struct.unpack(f"<{len(word)}H", boundaries)
+        if ends[-1] == length and all(a < b for a, b in zip((0, *ends), ends)):
+            result.append(word)
+    if pos != len(packet):
+        raise ValueError("unexpected trailing bytes")
+    return result
+
+
+class Sogou:
+    def __init__(self):
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        tls.load_default_certs()
+        self.conn = http.client.HTTPSConnection(HOST, timeout=0.6, context=tls)
+        self.last = 0
+        self.retry_after = 0
+
+    def query(self, code):
+        body = request_body(code)
+        now = time.monotonic()
+        if now < self.retry_after:
+            return []
+        if now - self.last > 10:
+            self.conn.close()
+        self.last = now
+        try:
+            # Fixed HTTPS origin, verified by the OS trust store. No cookies,
+            # device ID, account, query parameters, proxy or redirect follow.
+            self.conn.request("POST", PATH, body, {
+                "Content-Type": "application/x-www-form-urlencoded",
+                "User-Agent": "Souxin/0.1.0",
+            })
+            with self.conn.getresponse() as response:
+                if response.status != 200 or response.headers.get_content_type() != "application/octet-stream":
+                    raise ValueError("unexpected HTTP response")
+                packet = response.read(LIMIT + 1)
+            return decode_packet(packet, len(code))
+        except (ValueError, OSError, http.client.HTTPException):
+            self.conn.close()
+            self.retry_after = time.monotonic() + 2
+            raise
+
+
+def serve_one(client, provider):
+    credentials = client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+    if struct.unpack("3i", credentials)[1] != os.geteuid():
+        return
+    client.settimeout(0.1)
+    with client.makefile("rb", buffering=0) as stream:
+        line = stream.readline(66)
+    if not line.endswith(b"\n") or not CODE.fullmatch(line[:-1]):
+        return
+    # An edit, Escape, or a timeout may have cancelled a queued query.
+    if select.select([client], [], [], 0)[0]:
+        return
+    try:
+        result = provider.query(line[:-1])
+    except (ValueError, OSError, http.client.HTTPException):
+        result = []
+    client.sendall("\t".join(result).encode("utf-8") + b"\n")
+
+
+@contextmanager
+def listener():
+    raw = os.environ.get("XDG_RUNTIME_DIR", "")
+    root = Path(raw)
+    info = root.stat()
+    if (not root.is_absolute() or not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != os.geteuid() or info.st_mode & 0o077):
+        raise ValueError("需要当前用户的私有 XDG_RUNTIME_DIR")
+    path = str(root / SOCKET)
+    if os.environ.get("LISTEN_PID") == str(os.getpid()):
+        if os.environ.get("LISTEN_FDS") != "1":
+            raise ValueError("需要一个 systemd 套接字")
+        with socket.socket(fileno=3) as server:
+            if (server.family != socket.AF_UNIX or server.getsockname() != path
+                    or server.type != socket.SOCK_STREAM
+                    or not server.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)):
+                raise ValueError("systemd 套接字不匹配")
+            yield server
+        return
+
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+        server.bind(path)
+        inode = os.lstat(path).st_ino
+        try:
+            os.chmod(path, 0o600)
+            server.listen(8)
+            yield server
+        finally:
+            try:
+                if os.lstat(path).st_ino == inode:
+                    os.unlink(path)
+            except FileNotFoundError:
+                pass
+
+
+def serve():
+    os.umask(0o077)
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    with listener() as server:
+        provider = Sogou()
+        try:
+            while True:
+                client, _ = server.accept()
+                with client:
+                    try:
+                        serve_one(client, provider)
+                    except OSError:
+                        pass  # Clients can cancel at any time.
+        finally:
+            provider.conn.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description="搜新拼音的可选搜狗云候选服务")
+    subs = parser.add_subparsers(required=True, dest="command")
+    subs.add_parser("serve", help="仅监听当前用户的 Unix 套接字，按需向搜狗发送拼音")
+    subs.add_parser("check", help="通过 HTTPS 向搜狗发送固定样例 guochansuanli")
+    args = parser.parse_args()
+    if args.command == "serve":
+        serve()
+    else:
+        provider = Sogou()
+        try:
+            start = time.monotonic()
+            words = provider.query(b"guochansuanli")
+            ms = round((time.monotonic() - start) * 1000)
+            if not words:
+                raise ValueError("未返回覆盖完整拼音的候选")
+            print(f"{HOST}  guochansuanli → {' / '.join(words)}  {ms} ms")
+        finally:
+            provider.conn.close()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass
+    except (ValueError, OSError, http.client.HTTPException) as exc:
+        sys.exit(f"souxin-cloud: {exc}")

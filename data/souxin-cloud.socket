@@ -1,0 +1,10 @@
+[Unit]
+Description=Local socket for opt-in Souxin Sogou Pinyin queries
+
+[Socket]
+ListenStream=%t/souxin-sogou.sock
+SocketMode=0600
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

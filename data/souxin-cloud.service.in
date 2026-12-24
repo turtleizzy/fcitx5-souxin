@@ -1,0 +1,12 @@
+[Unit]
+Description=Souxin Pinyin HTTPS relay to Sogou
+Requires=souxin-cloud.socket
+After=souxin-cloud.socket
+
+[Service]
+ExecStart=@CMAKE_INSTALL_FULL_BINDIR@/souxin-cloud serve
+UMask=0077
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+LimitCORE=0

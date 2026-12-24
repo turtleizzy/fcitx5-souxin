@@ -1,0 +1,245 @@
+#include "lexicon.h"
+
+#include <algorithm>
+#include <cstdlib>
+#include <fstream>
+#include <string_view>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <fcitx-utils/fdstreambuf.h>
+#include <fcitx-utils/log.h>
+#include <fcitx-utils/standardpaths.h>
+#include <libime/core/userlanguagemodel.h>
+#include <libime/pinyin/pinyindictionary.h>
+
+namespace souxin {
+namespace {
+using namespace libime;
+using Type = fcitx::StandardPathsType;
+using Mode = fcitx::StandardPathsMode;
+using Paths = fcitx::StandardPaths;
+constexpr auto binary = PinyinDictFormat::Binary;
+constexpr size_t correctionLimit = 1024;
+
+bool matchesPronunciation(std::string_view code, std::string_view full) {
+    // A syllable boundary may be omitted, but one explicitly typed by the
+    // user must line up with a boundary in the imported pronunciation.
+    for (char c : full) {
+        if (!code.empty() && code.front() == c) code.remove_prefix(1);
+        else if (c != '\'') return false;
+    }
+    return code.empty();
+}
+
+std::unique_ptr<PinyinDictionary> baseDictionary() {
+    auto dictionary = std::make_unique<PinyinDictionary>();
+    dictionary->load(TrieDictionary::SystemDict, SOUXIN_BASE_DICT, binary);
+    return dictionary;
+}
+
+std::unique_ptr<UserLanguageModel> languageModel() {
+    auto model = DefaultLanguageModelResolver::instance().languageModelFileForLanguage("zh_CN");
+    if (!model) throw std::runtime_error("Missing libime zh_CN.lm");
+    return std::make_unique<UserLanguageModel>(model);
+}
+
+void readUserFile(const char *name, auto load) {
+    auto path = Paths::global().locate(Type::PkgData, name, Mode::User);
+    if (path.empty()) return;
+    try {
+        std::ifstream file(path, std::ios::binary);
+        if (file) load(file);
+    } catch (const std::exception &) {
+        FCITX_WARN() << "souxin: could not load " << name;
+    }
+}
+
+bool writeUserFile(const char *name, auto serialize) {
+    const auto &base = Paths::global().userDirectory(Type::PkgData);
+    if (base.empty()) return false;
+    auto target = base / name;
+    auto dir = target.parent_path();
+    std::filesystem::create_directories(dir);
+    if (std::filesystem::is_symlink(dir) || chmod(dir.c_str(), 0700)) return false;
+    // Fcitx safeSave may reapply the process umask after the callback. Keep
+    // private learning files at 0600 even on desktops using umask 0002.
+    auto tmp = target.string() + ".XXXXXX";
+    auto fd = fcitx::UnixFD::own(mkostemp(tmp.data(), O_CLOEXEC));
+    if (!fd.isValid()) return false;
+    try {
+        fcitx::OFDStreamBuf buffer(fd.fd());
+        std::ostream file(&buffer);
+        file.exceptions(std::ios::failbit | std::ios::badbit);
+        serialize(file);
+        file.flush();
+        if (::rename(tmp.c_str(), target.c_str()) == 0) return true;
+    } catch (...) {
+        ::unlink(tmp.c_str());
+        throw;
+    }
+    ::unlink(tmp.c_str());
+    return false;
+}
+} // namespace
+
+Lexicon::Lexicon() : ime_(baseDictionary(), languageModel()) {
+    using F = libime::PinyinFuzzyFlag;
+    PinyinFuzzyFlags flags{F::CommonTypo, F::Inner, F::InnerShort, F::VE_UE, F::PartialFinal};
+#ifdef SOUXIN_MIXED_LETTERS
+    flags |= F::Letter;
+#endif
+    ime_.setFuzzyFlags(flags);
+    ime_.setNBest(3);
+    ime_.setWordCandidateLimit(80);
+    ime_.setScoreFilter(1.5f);
+    ime_.setPartialLongWordLimit(0);
+    ime_.setPreeditMode(libime::PinyinPreeditMode::Pinyin);
+    readUserFile("souxin/user.dict", [this](auto &in) {
+        ime_.dict()->load(TrieDictionary::UserDict, in, binary);
+    });
+    readUserFile("souxin/history", [this](auto &in) { ime_.model()->load(in); });
+    readUserFile("souxin/corrections.tsv", [this](auto &in) {
+        for (std::string line; corrections_.size() < correctionLimit && std::getline(in, line);) {
+            auto pos = line.find('\t');
+            if (pos == std::string::npos) continue;
+            auto code = line.substr(0, pos), word = line.substr(pos + 1);
+            if (isCode(code) && code.size() <= 32 && validText(word) && word.size() <= 48)
+                corrections_.emplace_back(code, word);
+        }
+    });
+    reload();
+}
+
+void Lexicon::reload() {
+    const auto &paths = Paths::global();
+    mappings.load(paths.userDirectory(Type::PkgConfig) / "souxin");
+    auto *dict = ime_.dict();
+    dict->removeAll();
+    for (auto &[name, path] : paths.locate(Type::PkgData, "souxin/dictionaries",
+                                           fcitx::pathfilter::extension(".dict"), Mode::User)) {
+        try {
+            std::ifstream in(path, std::ios::binary);
+            if (!in) continue;
+            auto trie = PinyinDictionary::load(in, binary);
+            dict->addEmptyDict();
+            dict->setTrie(dict->dictSize() - 1, std::move(trie));
+        } catch (const std::exception &) {
+            FCITX_WARN() << "souxin: failed to load " << name.string();
+        }
+    }
+}
+
+void Lexicon::save() {
+    if (!dirty_) return;
+    try {
+        if (writeUserFile("souxin/user.dict", [&](auto &out) {
+                ime_.dict()->save(TrieDictionary::UserDict, out, binary);
+            }) &&
+            writeUserFile("souxin/history", [&](auto &out) { ime_.model()->save(out); }) &&
+            writeUserFile("souxin/corrections.tsv", [&](auto &out) {
+                for (const auto &[code, word] : corrections_) out << code << '\t' << word << '\n';
+            })) {
+            dirty_ = false;
+        }
+    } catch (const std::exception &) {
+        // Keep dirty_ so a later Fcitx save can retry.
+    }
+    if (dirty_) FCITX_WARN() << "souxin: failed to save learning data";
+}
+
+std::vector<Choice> Lexicon::choices(const PinyinContext &ctx, bool personalize) const {
+    std::vector<Choice> result;
+    const auto &local = ctx.candidatesToCursor();
+    result.reserve(local.size());
+    for (size_t i = 0; i < local.size(); ++i) {
+        result.push_back({local[i].toString(), Source::Local, i});
+    }
+    if (ctx.selectedLength() || ctx.cursor() != ctx.size()) return result;
+
+    // Only promote whole-input corrections. Pinning a partial match would
+    // turn Space into an unexpected multi-step selection for a full sentence.
+    const auto &code = ctx.userInput();
+    // Reserve one visible alternative for a complete imported pronunciation.
+    // Never promote a fuzzy or prefix hit, a negative weight or a single Hanzi.
+    // Matching the trie avoids building a second in-memory copy of every SCEL.
+    auto *dict = ime_.dict();
+    if (dict->dictSize() > 2 && code.size() >= 4 && !result.empty()) {
+        const auto limit = std::min<size_t>(result.size(), 80);
+        for (size_t i = 0; i < limit; ++i) {
+            if (result[i].text.size() < 6 || local[i].sentence().size() != 1 ||
+                local[i].sentence().back()->to()->index() != ctx.size()) continue;
+            auto full = ctx.candidateFullPinyin(i);
+            if (!matchesPronunciation(code, full)) continue;
+            bool imported = false;
+            for (size_t d = 2; d < dict->dictSize(); ++d) {
+                auto weight = dict->lookupWord(d, full, result[i].text);
+                if (weight && *weight >= 0) {
+                    imported = true;
+                    break;
+                }
+            }
+            if (imported) {
+                result[i].imported = true;
+                if (i > 1) std::rotate(result.begin() + 1, result.begin() + i, result.begin() + i + 1);
+                break;
+            }
+        }
+    }
+    if (personalize) {
+        auto pref = std::find_if(corrections_.begin(), corrections_.end(),
+                                 [&](auto &p) { return p.first == code; });
+        if (pref != corrections_.end()) {
+            auto match = std::find_if(result.begin(), result.end(),
+                                      [&](auto &c) { return c.text == pref->second; });
+            if (match == result.end()) {
+                result.insert(result.begin(), {pref->second, Source::Learned});
+            } else if (local[match->index].sentence().back()->to()->index() == ctx.size()) {
+                std::rotate(result.begin(), match, match + 1);
+            }
+        }
+    }
+    auto shortcuts = mappings.phrases.find(code);
+    if (shortcuts == mappings.phrases.end()) return result;
+    // Resolve duplicates before inserting anything. Otherwise removing a
+    // later shortcut's local twin can shift an earlier shortcut to the left.
+    std::erase_if(result, [&](const Choice &choice) {
+        return std::any_of(shortcuts->second.begin(), shortcuts->second.end(),
+                           [&](const Phrase &phrase) { return choice.text == phrase.text; });
+    });
+    size_t next = 0;
+    for (const auto &phrase : shortcuts->second) {
+        auto index = std::min(result.size(), std::max(next, size_t(phrase.position - 1)));
+        result.insert(result.begin() + index, {phrase.text, Source::Phrase});
+        next = index + 1;
+    }
+    return result;
+}
+
+void Lexicon::remember(const std::string &code, const std::string &word) {
+    if (!isCode(code) || code.size() > 32 || !validText(word) || word.size() > 48) return;
+    std::erase_if(corrections_, [&](auto &p) { return p.first == code; });
+    corrections_.emplace_front(code, word);
+    if (corrections_.size() > correctionLimit) corrections_.pop_back();
+    dirty_ = true;
+}
+
+std::optional<std::string> Lexicon::choose(PinyinContext &ctx, const Choice &choice,
+                                           bool learn, bool explicitSelection) {
+    auto text = choice.text;
+    if (choice.source == Source::Local) {
+        if (choice.index >= ctx.candidatesToCursor().size()) return {};
+        ctx.selectCandidatesToCursor(choice.index);
+        if (!ctx.selected()) return {};
+        text = ctx.selectedSentence();
+        if (learn) {
+            ctx.learn();
+            dirty_ = true;
+        }
+    }
+    if (learn && explicitSelection && choice.source != Source::Phrase)
+        remember(ctx.userInput(), text);
+    ctx.clear();
+    return text;
+}
+} // namespace souxin

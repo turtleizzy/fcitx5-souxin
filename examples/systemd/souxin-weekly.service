@@ -1,0 +1,8 @@
+[Unit]
+Description=Update the Sogou hot-word dictionary for Souxin Pinyin
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=/usr/bin/souxin-dict update --boost 1
+ExecStartPost=-/usr/bin/souxin-dict reload

@@ -1,0 +1,264 @@
+#!/usr/bin/env python3
+"""Import UTF-8 TSV or Sogou SCEL dictionaries into souxin's private directory."""
+
+import argparse
+import io
+import math
+import os
+from pathlib import Path
+import re
+import struct
+import subprocess
+import sys
+import tempfile
+
+
+MAX_BYTES = 32 * 1024 * 1024
+MAX_WORDS = 400_000
+MAX_LENGTH = 64
+WEEKLY_URL = "https://pinyin.sogou.com/d/dict/download_cell.php"
+
+
+def download_weekly(destination):
+    # Do not use ~/.curlrc or follow a downgrade to cleartext HTTP.
+    subprocess.run([
+        "curl", "--disable", "--fail", "--silent", "--show-error",
+        "--location", "--max-redirs", "5", "--proto", "=https",
+        "--proto-redir", "=https", "--connect-timeout", "5", "--max-time", "20",
+        "--max-filesize", str(MAX_BYTES), "--output", destination,
+        "--get", "--data", "id=4", "--data-urlencode", "name=网络流行新词",
+        "--data", "f=detail", WEEKLY_URL,
+    ], check=True, timeout=25)
+
+
+def default_directory():
+    base = Path(os.environ.get("XDG_DATA_HOME", ""))
+    if not base.is_absolute():
+        base = Path.home() / ".local/share"
+    return base / "fcitx5/souxin/dictionaries"
+
+
+def filename(name):
+    if (not name or name.startswith((".", "-")) or name != name.strip()
+            or not name.isprintable() or "/" in name or "\\" in name
+            or len(os.fsencode(name)) > 250):
+        raise ValueError("无效的词库名，请用 --name 指定一个简短且不含路径的名称")
+    return name + ".dict"
+
+
+def parse_weight(value):
+    if (not re.fullmatch(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)", value)
+            or not -10 <= float(value) <= 10):
+        raise ValueError("权重须为 -10 至 10 之间的数值")
+    return float(value)
+
+
+def read_text(data):
+    for number, line in enumerate(io.StringIO(data.decode("utf-8-sig")), 1):
+        line = line.rstrip("\r\n")
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        where = f"第 {number} 行"
+        if len(line) > 1024:
+            raise ValueError(f"{where}：每行最多 1024 个字符")
+        fields = [field.strip(" ") for field in line.split("\t")]
+        if len(fields) not in (2, 3):
+            raise ValueError(f"{where}：请用制表符分隔词语、拼音和可选权重")
+        word, pronunciation = fields[:2]
+        try:
+            weight = parse_weight(fields[2]) if len(fields) == 3 else 0.0
+        except ValueError as exc:
+            raise ValueError(f"{where}：{exc}") from exc
+        syllables = re.split(" +|'", pronunciation.replace("ü", "v"))
+        yield where, word, syllables, weight
+
+
+def read_scel(data):
+    # The known variants have a length-prefixed syllable table. The word
+    # area therefore starts after this table, not at a fixed 0x2628.
+    signature = data[4:8]
+    if (data[:4] != b"\x40\x15\0\0"
+            or signature not in (b"DCS\x01", b"\xd2mS\x01", b"ECS\x01")):
+        raise ValueError("无法识别 .scel 文件头，仅支持明文拼音细胞词库")
+    stream = io.BytesIO(data)
+
+    def take(length):
+        chunk = stream.read(length)
+        if len(chunk) != length:
+            raise ValueError(f"0x{stream.tell():x}：.scel 文件提前结束")
+        return chunk
+
+    def u16():
+        return int.from_bytes(take(2), "little")
+
+    def string(limit):
+        length = u16()
+        if not length or length % 2 or length > limit:
+            raise ValueError(f"0x{stream.tell():x}：无效的 UTF-16 字段长度")
+        return take(length).decode("utf-16le")
+
+    stream.seek(0x120)
+    groups, words = struct.unpack("<II", take(8))
+    if not 0 < groups <= words <= MAX_WORDS:
+        raise ValueError(".scel 词条计数无效或超过上限")
+    stream.seek(0x1540)
+    count = int.from_bytes(take(4), "little")
+    if not 0 < count <= 1024:
+        raise ValueError(".scel 拼音表长度无效")
+    table = {}
+    for _ in range(count):
+        index = u16()
+        if index in table:
+            raise ValueError(".scel 拼音表索引重复")
+        table[index] = string(12)
+
+    for _ in range(groups):
+        size, length = u16(), u16()
+        if not 0 < size <= words or length % 2 or not 0 < length <= 2 * MAX_LENGTH:
+            raise ValueError(f"0x{stream.tell():x}：无效的同音词组")
+        words -= size
+        syllables = []
+        for _ in range(length // 2):
+            index = u16()
+            if index not in table:
+                raise ValueError(f"0x{stream.tell():x}：未知的拼音索引 {index}")
+            syllables.append(table[index])
+        for _ in range(size):
+            where = f"0x{stream.tell():x}"
+            word = string(4 * MAX_LENGTH)
+            # Extension values include serial numbers and constants in the
+            # inspected samples. Do not interpret them as libime scores.
+            take(u16())
+            yield where, word, syllables, 0.0
+    end = stream.tell()
+    if signature == b"ECS\x01":
+        # ECS has up to three auxiliary sections. Check that they account
+        # for all trailing data without treating them as pinyin entries.
+        for pos in (0x5c, 0x68, 0x74):
+            count, start, length = struct.unpack_from("<III", data, pos)
+            if not (count or start or length):
+                continue
+            if start != end or bool(count) != bool(length) or count > length:
+                raise ValueError("ECS 附加区偏移或长度错误")
+            end += length
+    if words or end != len(data):
+        raise ValueError(".scel 词条数或文件长度与文件头不符")
+
+
+def load(source, boost):
+    if not source.is_file() or source.suffix.lower() == ".dict":
+        raise ValueError("请输入现有的 .scel 或 UTF-8 文本文件")
+    with source.open("rb") as stream:
+        data = stream.read(MAX_BYTES + 1)
+    if len(data) > MAX_BYTES:
+        raise ValueError("文件大于 32 MiB，请分批导入")
+    reader = read_scel if source.suffix.lower() == ".scel" else read_text
+    entries = {}
+    aliases = {"lue": "lve", "nue": "nve"}
+    count = 0
+    for count, (where, word, syllables, weight) in enumerate(reader(data), 1):
+        if count > MAX_WORDS:
+            raise ValueError("超过 40 万条，请分批导入")
+        if (not word or not word.isprintable() or any(c in word for c in ' "\\')
+                or len(word) > MAX_LENGTH):
+            raise ValueError(f"{where}：词语为空、过长或包含不支持的字符")
+        if len(word) != len(syllables):
+            raise ValueError(f"{where}：请为每个字指定一个音节")
+        if any(not re.fullmatch("[a-z]{1,6}|[A-Z]", s) for s in syllables):
+            raise ValueError(f"{where}：拼音格式错误")
+        weight += boost
+        if not -10 <= weight <= 10:
+            raise ValueError(f"{where}：叠加 --boost 后权重超出 -10 至 10 的范围")
+        key = word, "'".join(aliases.get(s, s) for s in syllables)
+        if key not in entries or weight > entries[key][0]:
+            entries[key] = weight, where
+    if not entries:
+        raise ValueError("没有可导入的词条")
+    return count, entries
+
+
+def compile_and_verify(entries, work):
+    text, binary, dump = work / "source", work / "binary", work / "dump"
+    with text.open("w", encoding="utf-8") as stream:
+        for (word, pinyin), (weight, _) in entries.items():
+            stream.write(f"{word} {pinyin} {weight}\n")
+    # libime_pinyindict may report success even after dropping illegal pinyin.
+    # Read back the generated file, checking every key and float32 score.
+    for args in ([text, binary], ["-d", binary, dump]):
+        subprocess.run(["libime_pinyindict", *args], check=True, timeout=120,
+                       stderr=subprocess.DEVNULL)
+    with dump.open(encoding="utf-8") as stream:
+        for line in stream:
+            word, pinyin, value = line.split()
+            expected = entries.pop((word, pinyin), None)
+            if not expected or not math.isclose(float(value), expected[0], rel_tol=1e-6):
+                raise ValueError("libime 编译后的词条或权重与输入不符")
+    if entries:
+        (_, pinyin), (_, where) = next(iter(entries.items()))
+        raise ValueError(f"{where}：libime 未收录该词条，请检查全拼 {pinyin}")
+    return binary
+
+
+def main():
+    parser = argparse.ArgumentParser(description="管理搜新拼音词库")
+    parser.add_argument("--directory", type=Path, default=default_directory(),
+                        help="指定词库目录")
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("list", help="列出已安装的词库")
+    commands.add_parser("reload", help="通知当前会话的搜新插件重载词库和配置")
+    update = commands.add_parser("update", help="从搜狗官网更新“网络流行新词”")
+    remove = commands.add_parser("remove", help="按名称删除词库")
+    remove.add_argument("name")
+    install = commands.add_parser("import", help="导入或更新同名词库")
+    install.add_argument("file", type=Path)
+    install.add_argument("--name", help="词库名，默认为文件名去掉最后一个扩展名")
+    for command in (install, update):
+        command.add_argument("--boost", default="0", help="为整库加权，默认 0，可用小数")
+    args = parser.parse_args()
+    directory = args.directory
+    if args.command == "reload":
+        subprocess.run(["gdbus", "call", "--session", "--dest", "org.fcitx.Fcitx5",
+                        "--object-path", "/controller", "--method",
+                        "org.fcitx.Fcitx.Controller1.ReloadAddonConfig", "souxin"],
+                       check=True, timeout=5, stdout=subprocess.DEVNULL)
+        print("重载请求已发送，如正在组字，词库将在完成组字后更新。")
+        return
+    if args.command == "list":
+        for path in sorted(directory.glob("*.dict")):
+            if path.is_file() and not path.is_symlink():
+                print(path.stem)
+        return
+    if args.command == "remove":
+        (directory / filename(args.name)).unlink()
+        print(f"已移除 {args.name}")
+        return
+
+    boost = parse_weight(args.boost)
+    name = "sogou-weekly" if args.command == "update" else (
+        args.name if args.name is not None else args.file.stem)
+    target = directory / filename(name)
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=directory) as temp:
+        work = Path(temp).absolute()
+        if args.command == "update":
+            source = work / "download.scel"
+            download_weekly(source)
+        else:
+            source = args.file
+        count, entries = load(source, boost)
+        unique = len(entries)
+        binary = compile_and_verify(entries, work)
+        binary.chmod(0o600)
+        binary.replace(target)
+    print(f"已写入 {target}，共 {unique} 条，合并重复 {count - unique} 条")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except subprocess.TimeoutExpired as exc:
+        sys.exit(f"souxin-dict: {exc.cmd[0]} 超时")
+    except subprocess.CalledProcessError as exc:
+        sys.exit(f"souxin-dict: {exc.cmd[0]} 失败，退出码 {exc.returncode}")
+    except (OSError, ValueError) as exc:
+        sys.exit(f"souxin-dict: {exc}")

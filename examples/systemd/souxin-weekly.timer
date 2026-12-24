@@ -1,0 +1,10 @@
+[Unit]
+Description=Check for updated Souxin Pinyin terms every week
+
+[Timer]
+OnCalendar=Thu *-*-* 12:00:00
+Persistent=true
+RandomizedDelaySec=30min
+
+[Install]
+WantedBy=timers.target
