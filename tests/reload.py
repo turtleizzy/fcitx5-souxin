@@ -26,14 +26,16 @@ settings() {
         --method org.fcitx.Fcitx.Controller1.GetConfig fcitx://config/addon/souxin
 }
 settings | grep -F "'PageSize': <'5'>" > /dev/null
+settings | grep -F "'PreferenceHalfLifeDays': <'30'>" > /dev/null
 settings | grep -F '/souxin-dict-gui' > /dev/null
 settings | grep -F '/souxin-punctuation' > /dev/null
 settings | grep -F "'LeftShiftSwitch': <'True'>" > /dev/null
 settings | grep -F "'FullWidth': <'False'>" > /dev/null
 settings | grep -F "'EnableCloud': <'False'>" > /dev/null
-printf 'PageSize=8\nEnableCloud=True\nCloudCount=1\n' > "$XDG_CONFIG_HOME/fcitx5/conf/souxin.conf"
+printf 'PageSize=8\nPreferenceHalfLifeDays=14\nEnableCloud=True\nCloudCount=1\n' > "$XDG_CONFIG_HOME/fcitx5/conf/souxin.conf"
 "$1" reload
 settings | grep -F "'PageSize': <'8'>" > /dev/null
+settings | grep -F "'PreferenceHalfLifeDays': <'14'>" > /dev/null
 settings | grep -F "'EnableCloud': <'True'>" > /dev/null
 settings | grep -F "'CloudCount': <'1'>" > /dev/null
 fcitx5-remote -e

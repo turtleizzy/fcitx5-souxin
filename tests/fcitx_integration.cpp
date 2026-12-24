@@ -426,6 +426,103 @@ void testLearning(Instance &instance, Client &client, std::string_view scenario)
     instance.save();
 }
 
+void testContext(Instance &instance, Client &client, bool train) {
+    // Candidate order varies across system dictionaries. Accept a matching
+    // prefix with Space, but always use a number or click for the correction.
+    auto select = [&](std::string_view code, const std::string &word, bool click = false) {
+        client.type(code);
+        auto list = client.inputPanel().candidateList();
+        int i = 0;
+        while (list && i < list->size() && client.candidate(i) != word) ++i;
+        require(list && i < list->size(), "context fixture missing " + word);
+        if (click) list->candidate(i).select(&client);
+        else if (i == 0 && code != "lianjie") client.press(FcitxKey_space);
+        else client.press(static_cast<KeySym>(FcitxKey_1 + i));
+        client.expectCommit(word);
+        client.expectIdle();
+    };
+    auto page = [&] { select("wangye", "网页"); };
+    auto database = [&] { select("shujuku", "数据库"); };
+    auto possessive = [&] { select("de", "的"); };
+    auto check = [&](const std::string &expected) {
+        client.type("lianjie");
+        auto first = client.candidate(0);
+        require(first == expected, "expected contextual " + expected + ", got " + first);
+        client.press(FcitxKey_Escape);
+        client.expectIdle();
+    };
+    auto example = [&](const std::string &word, bool click = false) {
+        if (train) {
+            select("lianjie", word, click);
+            client.reset();
+        } else {
+            check(word);
+        }
+    };
+    // Reverse the usual collocations after 的. Keeping just the last word,
+    // or one global correction, cannot pass all four cases after restart.
+    page();
+    example("链接", true);
+    database();
+    example("连接");
+    page();
+    possessive();
+    example("连接");
+    database();
+    possessive();
+    example("链接", true);
+    example("联结");
+    if (train) {
+        instance.save();
+        return;
+    }
+
+    page();
+    client.press(FcitxKey_comma);
+    client.expectCommit("，");
+    check("联结");
+    page();
+    client.reset();
+    check("联结");
+    page();
+    require(!client.send(FcitxKey_v, KeyState::Ctrl), "swallowed paste shortcut");
+    check("联结");
+    page();
+    client.setCapabilityFlags(CapabilityFlag::Terminal);
+    select("lianjie", "连结");
+    client.setCapabilityFlags(CapabilityFlag::NoFlag);
+    check("联结");
+    page();
+    client.setCapabilityFlags(CapabilityFlag::Sensitive);
+    client.setCapabilityFlags(CapabilityFlag::NoFlag);
+    check("联结");
+
+    auto *engine = instance.inputMethodEngine(&client);
+    RawConfig options;
+    page();
+    options["Learning"] = "False";
+    engine->setConfig(options);
+    check("联结");
+    page();
+    check("联结");
+    select("lianjie", "连结");
+    options["Learning"] = "True";
+    engine->setConfig(options);
+    check("联结");
+
+    page();
+    possessive();
+    client.type("lianjie");
+    require(client.candidate(0) == "连接" && client.canForget(0) &&
+            client.send(FcitxKey_1, KeyState::Ctrl), "cannot forget contextual choice");
+    client.expectCommit("");
+    client.press(FcitxKey_Escape);
+    database();
+    possessive();
+    check("链接");
+    instance.save();
+}
+
 void testCustom(Instance &instance, Client &client) {
     client.type("nihao");
     require(client.candidate(1) == "备用文本" && client.candidate(2) == "你好",
@@ -682,6 +779,8 @@ int main(int argc, char *argv[]) try {
         if (scenario == "forget-menu") scenario = "forget-full-key";
 #endif
         testLearning(instance, client, scenario);
+    } else if (scenario == "train-context" || scenario == "check-context") {
+        testContext(instance, client, scenario == "train-context");
     } else if (scenario == "custom") {
         testCustom(instance, client);
     } else if (scenario == "rank-souxin" || builtin) {

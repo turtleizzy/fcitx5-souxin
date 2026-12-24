@@ -124,6 +124,11 @@ def run_cloud(executable, scenario, home, env, probe=None):
         print(f"Fcitx integration passed ({scenario})")
 
 
+def saved_choices(saved):
+    rows = (saved / "corrections.tsv").read_text(encoding="utf-8").splitlines()
+    return [(code, word) for code, word, *_ in (row.split("\t") for row in rows)]
+
+
 def run_default(executable, home, env):
     subprocess.run([executable, "default"], env=env, cwd=home, check=True, timeout=20)
     saved = home / "data/fcitx5/souxin"
@@ -133,8 +138,7 @@ def run_default(executable, home, env):
         path = saved / name
         if stat.S_IMODE(path.stat().st_mode) != 0o600:
             raise AssertionError(f"incorrect permissions on {name}")
-    corrections = (saved / "corrections.tsv").read_text(encoding="utf-8")
-    entries = dict(line.split("\t", 1) for line in corrections.splitlines())
+    entries = dict(saved_choices(saved))
     if "tianqi" in entries or entries.get("nihao") != "你好":
         raise AssertionError("only completed segment choices should be pinned")
     learned = entries["shi"]
@@ -157,10 +161,9 @@ def run_learning(executable, home, env):
         history = subprocess.check_output(
             ["libime_history", saved / "history", "-"],
             env=env, cwd=home, encoding="utf-8", timeout=5)
-        corrections = (saved / "corrections.tsv").read_text(encoding="utf-8")
         if (("世界苹果 shi'jie'ping'guo " in dictionary) != learned or
                 ("世界苹果" in history) != learned or
-                ("shijiepingguo\t世界苹果" in corrections) != learned):
+                (("shijiepingguo", "世界苹果") in saved_choices(saved)) != learned):
             raise AssertionError("inconsistent saved learning data")
 
     run("terminal-segments")
@@ -175,6 +178,56 @@ def run_learning(executable, home, env):
         config.write_text("Learning=True\n", encoding="utf-8")
         run(method)
         check_files(False)
+
+
+def run_context(executable, home, env):
+    saved = home / "data/fcitx5/souxin"
+    for scenario in ("train-context", "check-context"):
+        subprocess.run([executable, scenario], env=env, cwd=home, check=True, timeout=20)
+        words = {word for code, word in saved_choices(saved) if code == "lianjie"}
+        expected = {"链接", "联结"}
+        if scenario == "train-context":
+            expected.add("连接")
+        if words != expected:
+            raise AssertionError(f"{scenario}: unexpected saved choices {words}")
+
+
+def run_decay(executable, home, env):
+    # Age only the throwaway preferences, leaving libime's history in place.
+    # A duplicate global learn() would keep 联结 first even after expiration.
+    def candidates():
+        row = subprocess.check_output([executable, "rank-souxin"], cwd=home, env=env,
+                                      input="lianjie\n", encoding="utf-8", timeout=5)
+        return row.strip().split("\t")
+
+    original = candidates()
+    subprocess.run([executable, "train-context"], env=env, cwd=home, check=True, timeout=20)
+    prefs = home / "data/fcitx5/souxin/corrections.tsv"
+    records = [row.split("\t") for row in prefs.read_text(encoding="utf-8").splitlines()]
+    if candidates()[0] != "联结":
+        raise AssertionError("failed to learn a fresh generic correction")
+
+    def age(days):
+        rows = []
+        for code, word, hour, *other in records:
+            rows.append("\t".join([code, word, str(int(hour) - days * 24), *other]))
+        prefs.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+    age(31)
+    if candidates()[:2] != [original[0], "联结"]:
+        raise AssertionError("an old correction did not step down to an alternative")
+    age(61)
+    if candidates()[:3] != original[:3]:
+        raise AssertionError("an expired correction still affected ranking")
+    config = home / "config/fcitx5/conf/souxin.conf"
+    config.parent.mkdir(exist_ok=True)
+    config.write_text("PreferenceHalfLifeDays=7\n", encoding="utf-8")
+    age(15)
+    if candidates()[:3] != original[:3]:
+        raise AssertionError("custom half-life did not reach the ranker")
+    prefs.write_text("lianjie\t联结\n", encoding="utf-8")
+    if candidates()[0] != "联结":
+        raise AssertionError("failed to read 0.2.x corrections")
 
 
 def run_custom(executable, home, env):
@@ -203,6 +256,6 @@ if __name__ == "__main__":
             with isolated_profile(build_dir) as (home, env):
                 run_cloud(executable, scenario, home, env)
     else:
-        for check in (run_default, run_custom, run_learning):
+        for check in (run_default, run_custom, run_learning, run_context, run_decay):
             with isolated_profile(build_dir) as (home, env):
                 check(executable, home, env)

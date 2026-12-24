@@ -34,7 +34,6 @@ using Type = fcitx::StandardPathsType;
 using Paths = fcitx::StandardPaths;
 #endif
 constexpr auto binary = PinyinDictFormat::Binary;
-constexpr size_t correctionLimit = 1024;
 
 std::filesystem::path userDirectory(Type type) {
     // Older StandardPath returns a string and locate() also searches system
@@ -171,13 +170,10 @@ Lexicon::Lexicon() : ime_(baseDictionary(), languageModel()) {
     });
     readUserFile("souxin/history", [this](auto &in) { ime_.model()->load(in); });
     readUserFile("souxin/corrections.tsv", [this](auto &in) {
-        for (std::string line; corrections_.size() < correctionLimit && std::getline(in, line);) {
-            auto pos = line.find('\t');
-            if (pos == std::string::npos) continue;
-            auto code = line.substr(0, pos), word = line.substr(pos + 1);
-            if (isCode(code) && code.size() <= 32 && validText(word) && word.size() <= 48)
-                corrections_.emplace_back(code, word);
-        }
+        auto path = userDirectory(Type::PkgData) / "souxin/corrections.tsv";
+        struct stat info{};
+        auto now = currentHour();
+        preferences_.load(in, ::stat(path.c_str(), &info) ? now : info.st_mtime / 3600, now);
     });
     reload();
 }
@@ -209,7 +205,7 @@ void Lexicon::save() {
             }) &&
             writeUserFile("souxin/history", [&](auto &out) { ime_.model()->save(out); }) &&
             writeUserFile("souxin/corrections.tsv", [&](auto &out) {
-                for (const auto &[code, word] : corrections_) out << code << '\t' << word << '\n';
+                preferences_.save(out, currentHour());
             })) {
             dirty_ = false;
         }
@@ -219,7 +215,8 @@ void Lexicon::save() {
     if (dirty_) FCITX_WARN() << "souxin: failed to save learning data";
 }
 
-std::vector<Choice> Lexicon::choices(const PinyinContext &ctx, bool personalize) const {
+std::vector<Choice> Lexicon::choices(const PinyinContext &ctx, bool personalize,
+                                      const Preferences::Context &context) const {
     std::vector<Choice> result;
     const auto &local = ctx.candidatesToCursor();
     result.reserve(local.size());
@@ -258,16 +255,20 @@ std::vector<Choice> Lexicon::choices(const PinyinContext &ctx, bool personalize)
         }
     }
     if (personalize) {
-        auto pref = std::find_if(corrections_.begin(), corrections_.end(),
-                                 [&](auto &p) { return p.first == code; });
-        if (pref != corrections_.end()) {
+        if (auto pref = preferences_.best(code, context, currentHour())) {
+            // An unrelated global preference can remain visible behind the
+            // first contextual hit and the reserved dictionary alternative.
+            size_t position = 0;
+            if (pref->alternative && !result.empty())
+                position = result.size() > 1 && result[1].imported ? 2 : 1;
             auto match = std::find_if(result.begin(), result.end(),
-                                      [&](auto &c) { return c.text == pref->second; });
+                                      [&](auto &c) { return c.text == pref->word; });
+            auto target = result.begin() + position;
             if (match == result.end()) {
-                result.insert(result.begin(), {pref->second, Source::Learned});
-            } else if (local[match->index].sentence().back()->to()->index() == ctx.size()) {
-                match->pinned = true;
-                std::rotate(result.begin(), match, match + 1);
+                result.insert(target, {pref->word, Source::Learned});
+            } else if (match > target &&
+                       local[match->index].sentence().back()->to()->index() == ctx.size()) {
+                std::rotate(target, match, match + 1);
             }
         }
     }
@@ -286,14 +287,6 @@ std::vector<Choice> Lexicon::choices(const PinyinContext &ctx, bool personalize)
         next = index + 1;
     }
     return result;
-}
-
-void Lexicon::remember(const std::string &code, const std::string &word) {
-    if (!isCode(code) || code.size() > 32 || !validText(word) || word.size() > 48) return;
-    std::erase_if(corrections_, [&](auto &p) { return p.first == code; });
-    corrections_.emplace_front(code, word);
-    if (corrections_.size() > correctionLimit) corrections_.pop_back();
-    dirty_ = true;
 }
 
 // libime may learn a sentence as several separate words. When the user
@@ -336,7 +329,8 @@ bool Lexicon::canForget(const PinyinContext &ctx, const Choice &choice) const {
     if (choice.source == Source::Learned) return true;
     if (choice.source != Source::Local || choice.index >= ctx.candidatesToCursor().size())
         return false;
-    if (choice.pinned || !ime_.model()->history().isUnknown(choice.text)) return true;
+    if (preferences_.contains(ctx.userInput(), choice.text) ||
+        !ime_.model()->history().isUnknown(choice.text)) return true;
     auto full = ctx.candidateFullPinyin(choice.index);
     return lookupWord(*ime_.dict(), TrieDictionary::UserDict, full, choice.text).has_value();
 }
@@ -354,28 +348,38 @@ void Lexicon::forget(PinyinContext &ctx, const Choice &choice) {
     if (!full.empty() && lookupWord(*ime_.dict(), TrieDictionary::UserDict, full, choice.text))
         ime_.dict()->removeWord(TrieDictionary::UserDict, full, choice.text);
     ime_.model()->history().forget(choice.text);
-    // Also remove pins from alternative spellings, including abbreviations.
-    std::erase_if(corrections_, [&](auto &entry) { return entry.second == choice.text; });
+    preferences_.forget(choice.text);
     dirty_ = true;
     ctx.type(code);
 }
 
 std::optional<std::string> Lexicon::choose(PinyinContext &ctx, const Choice &choice,
-                                           bool learn, bool explicitSelection) {
+                                           bool learn, bool explicitSelection,
+                                           const Preferences::Context &context) {
     auto text = choice.text;
-    if (choice.source == Source::Local) {
+    const bool local = choice.source == Source::Local;
+    const bool segmented = ctx.selectedLength() != 0;
+    if (local) {
         if (choice.index >= ctx.candidatesToCursor().size()) return {};
-        bool segmented = ctx.selectedLength() != 0;
         ctx.selectCandidatesToCursor(choice.index);
         if (!ctx.selected()) return {};
         text = ctx.selectedSentence();
-        if (learn) {
-            if (!segmented || !learnSegments(ctx, text)) ctx.learn();
-            dirty_ = true;
-        }
     }
-    if (learn && explicitSelection && choice.source != Source::Phrase)
-        remember(ctx.userInput(), text);
+    if (learn && choice.source != Source::Phrase) {
+        const bool tracked = preferences_.observe(ctx.userInput(), text, context,
+                                                  explicitSelection, currentHour());
+        if (local) {
+            // Writing a single-word correction to global libime history too
+            // would bypass both its context boundary and its expiration.
+            if (segmented) {
+                if (!learnSegments(ctx, text)) ctx.learn();
+            } else if (ctx.selectedWords().size() != 1 ||
+                       (!tracked && !preferences_.contains(ctx.userInput(), text))) {
+                ctx.learn();
+            }
+        }
+        if (local || tracked) dirty_ = true;
+    }
     ctx.clear();
     return text;
 }

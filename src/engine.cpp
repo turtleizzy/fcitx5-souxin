@@ -29,6 +29,8 @@ FCITX_CONFIGURATION(Settings,
                                      SOUXIN_BINDIR "/souxin-punctuation"};
     Option<int, IntConstrain> pageSize{this, "PageSize", "每页候选数", 5, IntConstrain(3, 9)};
     Option<bool> learning{this, "Learning", "学习选词和组词", true};
+    Option<int, IntConstrain> halfLife{this, "PreferenceHalfLifeDays", "选词偏好半衰期（天）",
+                                         30, IntConstrain(1, 180)};
     Option<bool> shift{this, "LeftShiftSwitch", "轻按左 Shift 切换中英文（全局快捷键优先）", true};
     Option<bool> fullWidth{this, "FullWidth", "默认使用全角字符", false};
     KeyListOption widthKeys{this, "FullWidthKeys", "切换全半角",
@@ -60,15 +62,19 @@ struct State final : InputContextProperty {
         ctx.setMaxSize(96);
     }
     void updateContext(const std::string &word = {}) {
+        if (word.empty()) {
+            context.clear();
+        } else {
+            if (context.size() == 2) context.erase(context.begin());
+            context.push_back(word);
+        }
 #ifndef SOUXIN_LEGACY_LIBIME
-        if (word.empty()) ctx.clearContextWords();
-        else ctx.setContextWords({word});
-#else
-        // libime 1.1.5 has no cross-composition context.
-        (void)word;
+        if (context.empty()) ctx.clearContextWords();
+        else ctx.setContextWords(context);
 #endif
     }
     libime::PinyinContext ctx;
+    Preferences::Context context;
     Punctuation punctuation;
     CloudRequest request;
     uint64_t revision = 0;
@@ -180,6 +186,7 @@ public:
             return new State(lexicon_.ime(), config_);
         }) {
         readAsIni(config_, configPath);
+        lexicon_.setHalfLife(*config_.halfLife);
         instance_->inputContextManager().registerProperty("souxin", &factory_);
         auto addAction = [this](ModeAction &action, const char *name) {
             action.toggle = [this](InputContext *ic, ModeAction::Flag flag) { toggle(ic, flag); };
@@ -291,7 +298,11 @@ public:
                 event.filterAndAccept();
             return;
         }
-        if (modifiers.unset(KeyState::Shift) || key.check(FcitxKey_space, KeyState::Shift)) return;
+        if (modifiers.unset(KeyState::Shift) || key.check(FcitxKey_space, KeyState::Shift)) {
+            // A shortcut such as paste or undo can change the text under us.
+            s.updateContext();
+            return;
+        }
         if (s.english && !s.fullWidth) return;
         if (handle(ic, s, key)) event.filterAndAccept();
     }
@@ -303,6 +314,7 @@ private:
             instance_->inputMethod(ic) != "souxin" || !lexicon_.canForget(s.ctx, item))
             return false;
         if (apply) {
+            s.updateContext();
             lexicon_.forget(s.ctx, item);
             render(ic, s, false);
         }
@@ -348,7 +360,15 @@ private:
 
     void reconfigure(auto apply) {
         const bool width = *config_.fullWidth, punct = *config_.punctuation;
+        const bool learning = *config_.learning;
         apply();
+        lexicon_.setHalfLife(*config_.halfLife);
+        if (learning != *config_.learning) {
+            instance_->inputContextManager().foreach([this](InputContext *ic) {
+                ic->propertyFor(&factory_)->updateContext();
+                return true;
+            });
+        }
         updateHotkeys();
         refresh(width != *config_.fullWidth, punct != *config_.punctuation);
     }
@@ -399,7 +419,8 @@ private:
                 if (state.revision != rev || state.ctx.empty()) return;
                 const bool learn = *config_.learning && allowPersonalData(ic);
                 const bool explicitChoice = deliberate || state.ctx.selectedLength() != 0;
-                auto text = lexicon_.choose(state.ctx, choice, learn, explicitChoice);
+                auto text = lexicon_.choose(state.ctx, choice, learn, explicitChoice,
+                                            state.context);
                 if (!text) {
                     render(ic, state);
                     return;
@@ -463,7 +484,7 @@ private:
                 panel.setClientPreedit(preedit);
             else
                 panel.setPreedit(preedit);
-            auto choices = lexicon_.choices(s.ctx, allowPersonalData(ic));
+            auto choices = lexicon_.choices(s.ctx, allowPersonalData(ic), s.context);
 #ifdef SOUXIN_LEGACY_LIBIME
             // libime 1.1.5 can rank 天气 above 天 at tian|qi. Prefer matches
             // ending by the cursor, retaining their original selection indices.
@@ -537,6 +558,7 @@ private:
         auto list = ic->inputPanel().candidateList();
         if (!list || list->empty()) {
             if (index >= 0) return false;
+            s.updateContext();
             commit(ic, s, s.ctx.selectedSentence() + s.ctx.userInput().substr(s.ctx.selectedLength()));
             return true;
         }
