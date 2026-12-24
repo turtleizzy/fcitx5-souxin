@@ -1,14 +1,42 @@
 # 搜新拼音 · Souxin
 
-**搜新拼音是一个原生 Fcitx 5 中文输入法。** 用 [libime](https://github.com/fcitx/libime) 在本机切分拼音、组词和排序，支持导入搜狗细胞词库、更新网络流行新词，也可以让搜狗云补充候选。可与系统拼音并存，输入法 ID 为 `souxin`。
+原生 Fcitx 5 中文输入法。用 [libime](https://github.com/fcitx/libime) 在本机组词和排序，支持个人词条、搜狗细胞词库、自定义标点和可选的搜狗云候选。**默认离线**，可以与系统拼音并存，无需安装搜狗客户端、Wine 或虚拟机。
 
-这是独立社区项目。运行时无需安装搜狗客户端、Wine 或虚拟机。仓库不包含第三方安装器、专有模型、现成词库或个人输入记录。**默认离线**，更新词库和开启云候选是两项独立选择。
+## 安装与首次使用
+
+### 1. 下载安装包
+
+在 [GitHub Releases](https://github.com/turtleizzy/fcitx5-souxin/releases/latest) 的 **Assets** 中下载 `fcitx5-souxin_版本号_amd64.deb` 和 `SHA256SUMS`，放进同一个空目录。适用于使用 APT 的 x86-64 系统，运行 `dpkg --print-architecture` 应显示 `amd64`。
+
+在下载目录打开终端，校验通过后再安装。升级也用同一组命令。
+
+```sh
+sha256sum -c SHA256SUMS && sudo apt install ./fcitx5-souxin_*_amd64.deb
+```
+
+**版本要求**　[v0.2.0 的安装包](https://github.com/turtleizzy/fcitx5-souxin/releases/download/v0.2.0/fcitx5-souxin_0.2.0_amd64.deb) 需要 Fcitx 5 运行库 5.1.25+ 和 libime 1.1.18+。如果 APT 提示这些依赖版本过低，而系统已有 Fcitx 5.1.13+ 和 libime 1.1.13+，可以[从源码编译](#从源码编译)。其他版本的依赖以各自的发布说明和安装包为准。
+
+### 2. 启用搜新拼音
+
+1. 完成当前输入，在托盘菜单中重启 Fcitx 5。如果是首次安装 Fcitx 5，请先将它设为桌面输入法框架并重新登录。
+2. 打开「Fcitx 5 配置」，在右侧搜索「搜新拼音」或 `Souxin Pinyin`，选中后点向左的箭头，按「应用」。找不到时取消勾选「仅显示当前语言」。
+3. 在普通文本框切换到搜新拼音，输入 `nihao`，按空格选中“你好”，再按逗号，应得到“你好，”。轻按左 Shift 切换中英文。
+
+下图演示导入[示例词库](examples/words.tsv)后输入 `souxinpinyin` 的效果。下划线标出正在输入的拼音，空格选中首项“搜新拼音”。
+
+![GTK 输入框中的欢迎使用、拼音预编辑和 Fcitx 候选窗](docs/images/typing.png)
+
+### 3. 打开配置
+
+在「当前输入法」列表选中「搜新拼音」，点击两列之间的配置按钮。下图是 Fcitx 5 的 Qt 配置窗口，可直接打开词库和标点管理器，也可修改候选数、快捷键和学习选项。
+
+![搜新拼音的 Fcitx 配置页，包含词库、标点、模式切换和云候选](docs/images/settings.png)
+
+首次使用建议先在[扩展词库](#词库与常用短语)里更新一次网络流行新词。如果还想要实时云候选，请按[云候选说明](#可选的搜狗云候选)启动用户服务，再勾选窗口下方的云选项。**开启后，正在输入的拼音可能发给搜狗。**
+
+从 0.1.0 升级时，重启后即可继续使用已有配置、学习结果和词库，无需重新添加输入法。若原来手动导入过名为 `souxin-personal` 的词库，请先备份并改名，新版用这个名称保存个人词条。
 
 ## 选词体验
-
-在 Fcitx 5 中打开「搜新拼音」的配置页，可以直接进入词库和标点管理器。
-
-[![搜新拼音词库管理，含四条示例词](docs/images/dictionary.png)](docs/dictionaries.md)
 
 | 想解决的问题 | 可以怎么做 |
 | --- | --- |
@@ -20,29 +48,6 @@
 
 以上是特定版本和词库下的观察。详见[本地候选对照](docs/evaluation.md)和[联网实测](docs/cloud.md)。
 
-## 编译和安装
-
-需要支持 C++20 的编译器、CMake 3.22+、Fcitx 5.1.13+、libime 1.1.13+ 及对应的简体中文语言模型。已在 Fcitx 5.1.25 和 libime 1.1.18 上验证。以下命令适用于软件源中提供这些版本的 Debian / Ubuntu 系发行版。
-
-```sh
-sudo apt install git build-essential cmake ninja-build libboost-dev libfcitx5core-dev \
-    libimecore-dev libimepinyin-dev libime-data libime-data-language-model \
-    libime-bin python3 python3-gi gir1.2-gtk-3.0 curl ca-certificates libglib2.0-bin dpkg-dev
-git clone https://github.com/turtleizzy/fcitx5-souxin.git
-cd fcitx5-souxin
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr
-cmake --build build -j4
-ctest --test-dir build --output-on-failure
-cpack --config build/CPackConfig.cmake -B build/deb
-sudo apt install "./build/deb/fcitx5-souxin_0.2.0_$(dpkg --print-architecture).deb"
-```
-
-安装后，完成当前输入，从托盘重启 Fcitx 5。打开配置工具，搜索「搜新拼音」或「Souxin Pinyin」，添加到当前输入法组。如果列表中找不到，检查是否启用了「只显示当前语言」，以及插件和系统 Fcitx 的版本是否匹配。
-
-首次试用建议保留原输入法，在普通文本框中输入 `nihao`，按空格选中“你好”，再按逗号。如果还没添加词库，冷启动时的首选可能与内置拼音很接近。
-
-从 0.1.0 升级时，安装新版包后同样需要重启 Fcitx 5。已有配置、学习结果和导入词库会继续使用。若之前自行导入过名为 `souxin-personal` 的词库，请先备份并改名，新版用这个名称保存手工添加的个人词条。
-
 ## 词库与常用短语
 
 打开「个人词条和细胞词库」，也可直接运行 `souxin-dict-gui`。
@@ -52,6 +57,8 @@ sudo apt install "./build/deb/fcitx5-souxin_0.2.0_$(dpkg --print-architecture).d
 - **补充新词**　在「扩展词库」点击「更新搜狗新词」，按需下载一次官方网络流行新词。可以只更新词库，保持实时云候选关闭。
 
 图形界面保存后会自动请求重载。词条和搜索框可使用当前输入法，开启云候选时同样适用下文的隐私说明。全拼栏直接输入字母。
+
+![个人词条管理和扩展词库入口](docs/images/dictionary.png)
 
 ### 命令行导入
 
@@ -135,8 +142,35 @@ systemctl --user enable --now souxin-cloud.socket
 
 卸载前从输入法组中移除搜新，停用自己启用过的云服务和周更任务，执行 `sudo apt remove fcitx5-souxin` 后重启 Fcitx。用户目录中的数据会保留。
 
+## 从源码编译
+
+需要支持 C++20 的编译器、CMake 3.22+、Fcitx 5.1.13+、libime 1.1.13+ 及对应的简体中文语言模型。已在 Fcitx 5.1.25 和 libime 1.1.18 上验证。以下命令适用于软件源中提供这些版本的 Debian / Ubuntu 系发行版。
+
+```sh
+sudo apt install git build-essential cmake ninja-build file pkg-config libboost-dev libfcitx5core-dev \
+    libimecore-dev libimepinyin-dev libime-data libime-data-language-model \
+    libime-bin python3 python3-gi gir1.2-gtk-3.0 curl ca-certificates libglib2.0-bin dpkg-dev
+git clone https://github.com/turtleizzy/fcitx5-souxin.git
+cd fcitx5-souxin
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr
+cmake --build build -j4
+ctest --test-dir build --output-on-failure
+cpack --config build/CPackConfig.cmake -B build/deb
+sudo apt install ./build/deb/fcitx5-souxin_*_"$(dpkg --print-architecture)".deb
+```
+
+上述命令适用于全新的构建目录。若目录里有多个版本，请给 `apt install` 指定一个完整的 DEB 文件名。安装完毕后按[启用步骤](#2-启用搜新拼音)重启并添加输入法。
+
 ## 开发与验证
+
+搜新拼音是独立社区项目，输入法 ID 为 `souxin`。仓库不包含第三方安装器、专有模型、现成词库或个人输入记录。
 
 `src/` 是插件和本地排序逻辑，`tools/` 是词库命令和独立联网进程，`data/` 提供注册文件和 systemd 用户单元。CTest 只使用临时用户目录、本地 Unix 套接字与合成数据，不需要外网。应用级验证及可选联网测试见[测试记录](docs/evaluation.md)。
 
 当前支持简体中文全拼与简拼。未实现双拼、账号同步、用户备份 BIN 导入和动态脚本短语。每段拼音最多 96 个字符，达到上限后再打一个字母会按原文提交剩余拼音。请勿在公开问题中附上真实词库、学习记录、账号信息或私人输入截图。
+
+### 发布新版
+
+将形如 `v主版本.次版本.修订号` 的稳定版标签推到 GitHub，例如 `v0.2.1`。[发布工作流](https://github.com/turtleizzy/fcitx5-souxin/actions/workflows/release.yml)使用标签确定 DEB、插件和云客户端的版本，在 Ubuntu 26.04 amd64 上编译，运行离线测试并解包检查插件和两个图形管理器。全部通过后自动创建对应的 GitHub Release，附带 DEB 和 `SHA256SUMS`。
+
+普通分支推送不会发布。在 Actions 页面点 **Run workflow** 可以只构建并下载测试产物，不创建 Release。正式发布请使用新标签，避免覆盖旧版本。

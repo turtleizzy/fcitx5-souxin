@@ -2,7 +2,23 @@ cmake_minimum_required(VERSION 3.22)
 if(POLICY CMP0167)
     cmake_policy(SET CMP0167 NEW)
 endif()
-project(souxin VERSION 0.2.0 LANGUAGES CXX)
+# Release jobs pass the tag version explicitly. A source checkout uses its
+# nearest version tag, with a fallback for snapshots without Git metadata.
+if(NOT DEFINED SOUXIN_VERSION AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git")
+    execute_process(COMMAND git describe --tags --abbrev=0 --match "v[0-9]*"
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" OUTPUT_VARIABLE tag
+        OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+    if(tag MATCHES "^v([0-9]+[.][0-9]+[.][0-9]+)$")
+        set(SOUXIN_VERSION "${CMAKE_MATCH_1}")
+    endif()
+endif()
+if(NOT DEFINED SOUXIN_VERSION)
+    set(SOUXIN_VERSION 0.2.0)
+endif()
+if(NOT SOUXIN_VERSION MATCHES "^[0-9]+[.][0-9]+[.][0-9]+$")
+    message(FATAL_ERROR "Expected SOUXIN_VERSION in MAJOR.MINOR.PATCH format")
+endif()
+project(souxin VERSION "${SOUXIN_VERSION}" LANGUAGES CXX)
 include(GNUInstallDirs)
 include(CTest)
 set(CMAKE_CXX_STANDARD 20)
@@ -38,10 +54,13 @@ target_compile_options(souxin PRIVATE -Wall -Wextra -Wpedantic)
 set_target_properties(souxin PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/addon")
 install(TARGETS souxin LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}/fcitx5")
 foreach(folder addon inputmethod)
-    configure_file(data/${folder}/souxin.conf share/fcitx5/${folder}/souxin.conf COPYONLY)
-    install(FILES data/${folder}/souxin.conf DESTINATION "${CMAKE_INSTALL_DATADIR}/fcitx5/${folder}")
+    configure_file(data/${folder}/souxin.conf share/fcitx5/${folder}/souxin.conf @ONLY)
+    install(FILES "${CMAKE_CURRENT_BINARY_DIR}/share/fcitx5/${folder}/souxin.conf"
+            DESTINATION "${CMAKE_INSTALL_DATADIR}/fcitx5/${folder}")
 endforeach()
-install(PROGRAMS tools/souxin-dict tools/souxin-cloud tools/souxin-punctuation tools/souxin-dict-gui
+configure_file(tools/souxin-cloud souxin-cloud @ONLY)
+install(PROGRAMS tools/souxin-dict "${CMAKE_CURRENT_BINARY_DIR}/souxin-cloud"
+        tools/souxin-punctuation tools/souxin-dict-gui
         DESTINATION "${CMAKE_INSTALL_BINDIR}")
 install(FILES data/punctuation.tsv DESTINATION "${CMAKE_INSTALL_DATADIR}/fcitx5/souxin")
 configure_file(data/souxin-cloud.service.in souxin-cloud.service @ONLY)
@@ -56,6 +75,7 @@ install(FILES tests/everyday.tsv DESTINATION "${CMAKE_INSTALL_DATADIR}/doc/fcitx
 install(FILES docs/cloud.md docs/dictionaries.md docs/evaluation.md
         DESTINATION "${CMAKE_INSTALL_DATADIR}/doc/fcitx5-souxin/docs")
 install(FILES docs/images/dictionary.png docs/images/punctuation.png
+        docs/images/typing.png docs/images/settings.png
         DESTINATION "${CMAKE_INSTALL_DATADIR}/doc/fcitx5-souxin/docs/images")
 
 if(BUILD_TESTING)

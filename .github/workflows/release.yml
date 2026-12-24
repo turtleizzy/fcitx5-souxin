@@ -1,0 +1,100 @@
+name: Build and release DEB
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch: # Build and test only. A manual run never publishes a release.
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.event_name == 'workflow_dispatch' || !github.event.deleted
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build dpkg-dev file binutils pkg-config \
+            libboost-dev libfcitx5core-dev libimecore-dev libimepinyin-dev \
+            libime-data libime-data-language-model libime-bin python3 \
+            python3-gi gir1.2-gtk-3.0 xvfb xauth
+
+      - name: Build and run offline tests
+        shell: bash
+        run: |
+          options=()
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            options+=("-DSOUXIN_VERSION=${GITHUB_REF_NAME#v}")
+          fi
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/usr -DPython3_EXECUTABLE=/usr/bin/python3 "${options[@]}"
+          cmake --build build --parallel 2
+          ctest --test-dir build --output-on-failure --no-tests=error
+
+      - name: Test the packaged module and editors
+        shell: bash
+        run: |
+          cpack --config build/CPackConfig.cmake -B dist
+          files=(dist/fcitx5-souxin_*_amd64.deb)
+          [[ ${#files[@]} == 1 && -f "${files[0]}" ]]
+          deb="${files[0]}"
+          version=$(dpkg-deb -f "$deb" Version)
+          [[ $(dpkg-deb -f "$deb" Package) == fcitx5-souxin ]]
+          [[ $(dpkg-deb -f "$deb" Architecture) == amd64 ]]
+          [[ "$GITHUB_REF_TYPE" != tag || "v$version" == "$GITHUB_REF_NAME" ]]
+          /usr/bin/python3 -B tests/package.py "$deb"
+          /usr/bin/python3 -B tests/editor_smoke.py --deb "$deb"
+          cd dist
+          sha256sum "${deb##*/}" > SHA256SUMS
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: souxin-amd64
+          path: |
+            dist/fcitx5-souxin_*_amd64.deb
+            dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: souxin-amd64
+          digest-mismatch: error
+
+      - name: Verify and publish the existing tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          tag="$GITHUB_REF_NAME"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          deb="fcitx5-souxin_${tag#v}_amd64.deb"
+          sha256sum "$deb" | cmp - SHA256SUMS
+          [[ $(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha) == "$GITHUB_SHA" ]]
+          gh release create "$tag" "$deb" SHA256SUMS --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --title "搜新拼音 $tag" --generate-notes \
+            --notes "在 Ubuntu 26.04 amd64 上构建。下载 DEB 和 SHA256SUMS 后，在下载目录执行以下命令，完成后重启 Fcitx 5。
+
+          \`\`\`sh
+          sha256sum -c SHA256SUMS
+          sudo apt install ./$deb
+          \`\`\`"

@@ -16,6 +16,13 @@ def main():
     with tempfile.TemporaryDirectory(prefix="souxin-package-") as tmp:
         root = Path(tmp)
         subprocess.run(["dpkg-deb", "--extract", args.deb.resolve(), root], check=True)
+        version = subprocess.check_output(["dpkg-deb", "-f", args.deb.resolve(), "Version"],
+                                          text=True).strip()
+        addon = root / "usr/share/fcitx5/addon/souxin.conf"
+        relay = root / "usr/bin/souxin-cloud"
+        if (f"Version={version}" not in addon.read_text().splitlines() or
+                f'VERSION = "{version}"' not in relay.read_text().splitlines()):
+            raise ValueError("DEB, addon and cloud client versions do not match")
         modules = list(root.glob("usr/lib/**/fcitx5/libsouxin.so"))
         if len(modules) != 1:
             raise ValueError("expected exactly one Fcitx module")
