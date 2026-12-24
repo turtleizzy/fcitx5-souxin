@@ -3,13 +3,20 @@
 #include <algorithm>
 #include <cstdlib>
 #include <fstream>
+#include <stdexcept>
 #include <string_view>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include <fcitx-utils/fdstreambuf.h>
 #include <fcitx-utils/log.h>
+#ifdef SOUXIN_LEGACY_FCITX
+#include <sstream>
+#include <fcitx-utils/fs.h>
+#include <fcitx-utils/standardpath.h>
+#else
+#include <fcitx-utils/fdstreambuf.h>
 #include <fcitx-utils/standardpaths.h>
+#endif
 #include <fcitx-utils/utf8.h>
 #include <libime/core/historybigram.h>
 #include <libime/core/userlanguagemodel.h>
@@ -19,11 +26,56 @@
 namespace souxin {
 namespace {
 using namespace libime;
+#ifdef SOUXIN_LEGACY_FCITX
+using Paths = fcitx::StandardPath;
+using Type = Paths::Type;
+#else
 using Type = fcitx::StandardPathsType;
-using Mode = fcitx::StandardPathsMode;
 using Paths = fcitx::StandardPaths;
+#endif
 constexpr auto binary = PinyinDictFormat::Binary;
 constexpr size_t correctionLimit = 1024;
+
+std::filesystem::path userDirectory(Type type) {
+    // Older StandardPath returns a string and locate() also searches system
+    // directories. Only read private files from the user's own directory.
+    return Paths::global().userDirectory(type);
+}
+
+std::vector<std::filesystem::path> userDictionaries() {
+    auto base = userDirectory(Type::PkgData);
+    if (base.empty()) return {};
+    std::vector<std::filesystem::path> files;
+    std::error_code ec;
+    std::filesystem::directory_iterator it(base / "souxin/dictionaries", ec);
+    for (; !ec && it != std::filesystem::directory_iterator{}; it.increment(ec)) {
+        if (it->path().extension() == ".dict" && it->is_regular_file(ec))
+            files.push_back(it->path());
+    }
+    std::sort(files.begin(), files.end());
+    return files;
+}
+
+std::optional<float> lookupWord(const auto &dict, size_t index,
+                                std::string_view full, std::string_view word) try {
+    if constexpr (requires { dict.lookupWord(index, full, word); }) {
+        return dict.lookupWord(index, full, word);
+    } else {
+        // libime 1.1.5 stores each trie key as encoded syllables + '!' + UTF-8.
+        // matchWords() would search all dictionaries and lose the source.
+        if (full.empty()) return {};
+        auto key = PinyinEncoder::encodeFullPinyin(full);
+        if (key.empty()) return {};
+        key.push_back('!');
+        key.insert(key.end(), word.begin(), word.end());
+        auto cost = dict.trie(index)->exactMatchSearch(key.data(), key.size());
+        if (PinyinTrie::isValid(cost)) return cost;
+        return {};
+    }
+} catch (const std::invalid_argument &) {
+    // Both the encoder and the newer lookupWord reject incomplete syllables.
+    return {};
+}
 
 bool matchesPronunciation(std::string_view code, std::string_view full) {
     // A syllable boundary may be omitted, but one explicitly typed by the
@@ -48,10 +100,10 @@ std::unique_ptr<UserLanguageModel> languageModel() {
 }
 
 void readUserFile(const char *name, auto load) {
-    auto path = Paths::global().locate(Type::PkgData, name, Mode::User);
-    if (path.empty()) return;
+    auto base = userDirectory(Type::PkgData);
+    if (base.empty()) return;
     try {
-        std::ifstream file(path, std::ios::binary);
+        std::ifstream file(base / name, std::ios::binary);
         if (file) load(file);
     } catch (const std::exception &) {
         FCITX_WARN() << "souxin: could not load " << name;
@@ -59,7 +111,7 @@ void readUserFile(const char *name, auto load) {
 }
 
 bool writeUserFile(const char *name, auto serialize) {
-    const auto &base = Paths::global().userDirectory(Type::PkgData);
+    auto base = userDirectory(Type::PkgData);
     if (base.empty()) return false;
     auto target = base / name;
     auto dir = target.parent_path();
@@ -71,11 +123,25 @@ bool writeUserFile(const char *name, auto serialize) {
     auto fd = fcitx::UnixFD::own(mkostemp(tmp.data(), O_CLOEXEC));
     if (!fd.isValid()) return false;
     try {
+#ifdef SOUXIN_LEGACY_FCITX
+        // Fcitx before 5.1.13 has no OFDStreamBuf. Keep the original private
+        // descriptor open instead of reopening the temporary file by name.
+        std::ostringstream file;
+#else
         fcitx::OFDStreamBuf buffer(fd.fd());
         std::ostream file(&buffer);
+#endif
         file.exceptions(std::ios::failbit | std::ios::badbit);
         serialize(file);
         file.flush();
+#ifdef SOUXIN_LEGACY_FCITX
+        auto pending = file.view();
+        while (!pending.empty()) {
+            auto n = fcitx::fs::safeWrite(fd.fd(), pending.data(), pending.size());
+            if (n <= 0) throw std::ios_base::failure("write failed");
+            pending.remove_prefix(n);
+        }
+#endif
         if (::rename(tmp.c_str(), target.c_str()) == 0) return true;
     } catch (...) {
         ::unlink(tmp.c_str());
@@ -94,7 +160,9 @@ Lexicon::Lexicon() : ime_(baseDictionary(), languageModel()) {
 #endif
     ime_.setFuzzyFlags(flags);
     ime_.setNBest(3);
+#ifndef SOUXIN_LEGACY_LIBIME
     ime_.setWordCandidateLimit(80);
+#endif
     ime_.setScoreFilter(1.5f);
     ime_.setPartialLongWordLimit(0);
     ime_.setPreeditMode(libime::PinyinPreeditMode::Pinyin);
@@ -115,20 +183,20 @@ Lexicon::Lexicon() : ime_(baseDictionary(), languageModel()) {
 }
 
 void Lexicon::reload() {
-    const auto &paths = Paths::global();
-    mappings.load(paths.userDirectory(Type::PkgConfig) / "souxin");
+    auto config = userDirectory(Type::PkgConfig);
+    if (!config.empty()) mappings.load(config / "souxin");
     auto *dict = ime_.dict();
     dict->removeAll();
-    for (auto &[name, path] : paths.locate(Type::PkgData, "souxin/dictionaries",
-                                           fcitx::pathfilter::extension(".dict"), Mode::User)) {
+    for (const auto &path : userDictionaries()) {
+        const auto index = dict->dictSize();
         try {
             std::ifstream in(path, std::ios::binary);
             if (!in) continue;
-            auto trie = PinyinDictionary::load(in, binary);
             dict->addEmptyDict();
-            dict->setTrie(dict->dictSize() - 1, std::move(trie));
+            dict->load(index, in, binary);
         } catch (const std::exception &) {
-            FCITX_WARN() << "souxin: failed to load " << name.string();
+            if (dict->dictSize() > index) dict->removeFrom(index);
+            FCITX_WARN() << "souxin: failed to load " << path.filename().string();
         }
     }
 }
@@ -176,7 +244,7 @@ std::vector<Choice> Lexicon::choices(const PinyinContext &ctx, bool personalize)
             if (!matchesPronunciation(code, full)) continue;
             bool imported = false;
             for (size_t d = 2; d < dict->dictSize(); ++d) {
-                auto weight = dict->lookupWord(d, full, result[i].text);
+                auto weight = lookupWord(*dict, d, full, result[i].text);
                 if (weight && *weight >= 0) {
                     imported = true;
                     break;
@@ -247,8 +315,14 @@ bool Lexicon::learnSegments(const PinyinContext &ctx, const std::string &word) {
     auto full = ctx.selectedFullPinyin();
     auto *dict = ime_.dict();
     size_t d = 0;
-    while (d < dict->dictSize() && !dict->lookupWord(d, full, word)) ++d;
-    if (d == dict->dictSize()) dict->addWord(TrieDictionary::UserDict, full, word);
+    while (d < dict->dictSize() && !lookupWord(*dict, d, full, word)) ++d;
+    if (d == dict->dictSize()) {
+        try {
+            dict->addWord(TrieDictionary::UserDict, full, word);
+        } catch (const std::invalid_argument &) {
+            return false;
+        }
+    }
 #ifdef SOUXIN_HISTORY_WITH_CODE
     ime_.model()->history().addWithCode({{word, encoded}});
 #else
@@ -264,7 +338,7 @@ bool Lexicon::canForget(const PinyinContext &ctx, const Choice &choice) const {
         return false;
     if (choice.pinned || !ime_.model()->history().isUnknown(choice.text)) return true;
     auto full = ctx.candidateFullPinyin(choice.index);
-    return ime_.dict()->lookupWord(TrieDictionary::UserDict, full, choice.text).has_value();
+    return lookupWord(*ime_.dict(), TrieDictionary::UserDict, full, choice.text).has_value();
 }
 
 void Lexicon::forget(PinyinContext &ctx, const Choice &choice) {
@@ -274,8 +348,11 @@ void Lexicon::forget(PinyinContext &ctx, const Choice &choice) {
     if (choice.source == Source::Local) full = ctx.candidateFullPinyin(choice.index);
     // Re-decode the same composition without a stale lattice or context bias.
     ctx.clear();
+#ifndef SOUXIN_LEGACY_LIBIME
     ctx.clearContextWords();
-    if (!full.empty()) ime_.dict()->removeWord(TrieDictionary::UserDict, full, choice.text);
+#endif
+    if (!full.empty() && lookupWord(*ime_.dict(), TrieDictionary::UserDict, full, choice.text))
+        ime_.dict()->removeWord(TrieDictionary::UserDict, full, choice.text);
     ime_.model()->history().forget(choice.text);
     // Also remove pins from alternative spellings, including abbreviations.
     std::erase_if(corrections_, [&](auto &entry) { return entry.second == choice.text; });

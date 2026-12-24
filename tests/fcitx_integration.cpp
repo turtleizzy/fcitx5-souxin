@@ -67,13 +67,36 @@ public:
     std::string candidate(int index) {
         auto list = inputPanel().candidateList();
         require(list && list->size() > index, "missing candidate " + std::to_string(index));
-        return list->candidate(index).text().toString();
+        auto word = list->candidate(index).text().toString();
+#ifdef SOUXIN_LEGACY_FCITX
+        auto mark = comment(index);
+        if (!mark.empty()) word.resize(word.size() - mark.size() - 1);
+#endif
+        return word;
+    }
+
+    std::string comment(int index) {
+        const auto &item = inputPanel().candidateList()->candidate(index);
+#ifdef SOUXIN_LEGACY_FCITX
+        auto text = item.text().toString();
+        if (text.ends_with(" ☁")) return "☁";
+        if (text.ends_with(" 短语")) return "短语";
+        return {};
+#else
+        return item.comment().toString();
+#endif
     }
 
     bool canForget(int index) {
+#ifdef SOUXIN_LEGACY_FCITX
+        // A repeated Ctrl+digit is consumed only for forgettable candidates,
+        // without deleting a second word when the key is held down.
+        return send(static_cast<KeySym>(FcitxKey_1 + index), {KeyState::Ctrl, KeyState::Repeat});
+#else
         auto list = inputPanel().candidateList();
         return list && index < list->size() && list->toActionable() &&
                list->toActionable()->hasAction(list->candidate(index));
+#endif
     }
 
     void expectCommit(const std::string &expected) {
@@ -221,7 +244,7 @@ void dumpCandidates(Client &client) {
             for (int i = 0; i < 5 && i < list->size(); ++i) {
                 if (i)
                     std::cout << '\t';
-                std::cout << list->candidate(i).text().toString();
+                std::cout << client.candidate(i);
             }
         }
         std::cout << '\n';
@@ -354,19 +377,26 @@ void testLearning(Instance &instance, Client &client, std::string_view scenario)
     } else {
         require(client.canForget(0), "missing learned candidate action");
         auto old = client.inputPanel().candidateList();
+#ifdef SOUXIN_LEGACY_FCITX
+        auto triggerStale = [&] { old->candidate(0).select(&client); };
+#else
         auto *menu = old->toActionable();
         auto actions = menu->candidateActions(old->candidate(0));
         require(actions.size() == 1, "missing forget action");
+        auto triggerStale = [&] { menu->triggerAction(old->candidate(0), actions.front().id()); };
+#endif
         client.setCapabilityFlags(CapabilityFlag::Sensitive);
         client.expectIdle();
-        menu->triggerAction(old->candidate(0), actions.front().id());
+        triggerStale();
+        client.expectCommit("");
         client.setCapabilityFlags(CapabilityFlag::Terminal);
         client.type("sjpg");
         require(!client.canForget(0) && !client.send(FcitxKey_1, KeyState::Ctrl),
                 "terminal should not modify learning data");
         client.setCapabilityFlags(CapabilityFlag::NoFlag);
         client.type("sjpg");
-        menu->triggerAction(old->candidate(0), actions.front().id());
+        triggerStale();
+        client.expectCommit("");
         require(client.candidate(0) == "世界苹果" && client.canForget(0),
                 "stale candidate action was applied");
         if (scenario == "forget-key") {
@@ -374,8 +404,19 @@ void testLearning(Instance &instance, Client &client, std::string_view scenario)
                         client.candidate(0) == "世界苹果", "auto-repeat forgot a word");
             require(client.send(FcitxKey_1, KeyState::Ctrl), "unhandled forget key");
         } else {
+#ifdef SOUXIN_LEGACY_FCITX
+            // No candidate menu in Fcitx 5.1.7. Exercise the full spelling in
+            // addition to the abbreviation tested by the first pass.
+            client.press(FcitxKey_Escape);
+            client.type("shijiepingguo");
+            require(client.candidate(0) == "世界苹果" && client.send(FcitxKey_1, KeyState::Ctrl),
+                    "failed to forget the full spelling");
+            client.press(FcitxKey_Escape);
+            client.type("sjpg");
+#else
             auto list = client.inputPanel().candidateList();
             list->toActionable()->triggerAction(list->candidate(0), actions.front().id());
+#endif
         }
         client.expectCommit("");
         require(client.candidate(0) != "世界苹果", "forgotten preference still active");
@@ -389,6 +430,7 @@ void testCustom(Instance &instance, Client &client) {
     client.type("nihao");
     require(client.candidate(1) == "备用文本" && client.candidate(2) == "你好",
             "duplicate local candidate shifted an earlier shortcut");
+    require(client.comment(1) == "短语", "shortcut not marked");
     require(!client.canForget(1) && !client.send(FcitxKey_2, KeyState::Ctrl),
             "shortcut offered for deletion");
     client.press(FcitxKey_2);
@@ -557,7 +599,7 @@ void testCloud(Instance &instance, Client &client, std::string_view scenario) {
             std::cout << "  " << i + 1 << ". " << offline[i];
         std::cout << "\n合并之后";
         for (int i = 0; i < 5 && i < list->size(); ++i) {
-            auto mark = list->candidate(i).comment().toString();
+            auto mark = client.comment(i);
             std::cout << "  " << i + 1 << ". " << client.candidate(i) << mark;
             if (client.candidate(i) == expected && mark == "☁") selected = i;
         }
@@ -577,7 +619,7 @@ void testCloud(Instance &instance, Client &client, std::string_view scenario) {
     }
     if (scenario == "cloud") {
         require(client.candidate(1) == expected, "missing cloud candidate");
-        auto mark = client.inputPanel().candidateList()->candidate(1).comment().toString();
+        auto mark = client.comment(1);
         require(mark == "☁", "second candidate does not carry the cloud marker");
         client.press(FcitxKey_2);
         client.expectCommit(expected);
@@ -618,12 +660,16 @@ int main(int argc, char *argv[]) try {
         client.expectCommit(learned);
         client.type("shi");
         require(client.canForget(0), "system choice did not learn");
+#ifndef SOUXIN_LEGACY_FCITX
         auto list = client.inputPanel().candidateList();
         auto *menu = list->toActionable();
         auto &entry = list->candidate(0);
         auto action = menu->candidateActions(entry).front().id();
+#endif
         client.press(FcitxKey_Page_Down);
+#ifndef SOUXIN_LEGACY_FCITX
         menu->triggerAction(entry, action);
+#endif
         require(!client.send(FcitxKey_1, KeyState::Ctrl), "forgot entry from wrong page");
         client.press(FcitxKey_Page_Up);
         require(client.send(FcitxKey_1, KeyState::Ctrl), "failed to forget system preference");
@@ -632,6 +678,9 @@ int main(int argc, char *argv[]) try {
     } else if (scenario == "terminal-segments" || scenario == "learn-segments" ||
                scenario == "forget-key" || scenario == "forget-menu" ||
                scenario == "learning-disabled") {
+#ifdef SOUXIN_LEGACY_FCITX
+        if (scenario == "forget-menu") scenario = "forget-full-key";
+#endif
         testLearning(instance, client, scenario);
     } else if (scenario == "custom") {
         testCustom(instance, client);

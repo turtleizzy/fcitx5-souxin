@@ -6,15 +6,22 @@
 
 ### 1. 下载安装包
 
-在 [GitHub Releases](https://github.com/turtleizzy/fcitx5-souxin/releases/latest) 的 **Assets** 中下载 `fcitx5-souxin_版本号_amd64.deb` 和 `SHA256SUMS`，放进同一个空目录。适用于使用 APT 的 x86-64 系统，运行 `dpkg --print-architecture` 应显示 `amd64`。
+打开 [GitHub Releases](https://github.com/turtleizzy/fcitx5-souxin/releases/latest)，在 **Assets** 中按系统版本选择**一个** DEB，再下载同一版的 `SHA256SUMS`。从 v0.2.1 起，两份包分别使用对应 Ubuntu LTS 官方源构建，适用于 `dpkg --print-architecture` 输出为 `amd64` 的电脑。
 
-在下载目录打开终端，校验通过后再安装。升级也用同一组命令。
+| 系统 | 安装包文件名中的标记 | 构建所用 Fcitx / libime |
+| --- | --- | --- |
+| Ubuntu 24.04 LTS（Noble） | `ubuntu24.04_amd64.deb` | 5.1.7 / 1.1.5 |
+| Ubuntu 26.04 LTS（Resolute） | `ubuntu26.04_amd64.deb` | 5.1.19 / 1.1.14 |
+
+不确定版本时，运行 `grep -E '^(VERSION_ID|UBUNTU_CODENAME)=' /etc/os-release`。Ubuntu 衍生版可根据 `UBUNTU_CODENAME` 选择对应的包。两个包使用相同的包名，不能同时安装。其他平台可尝试[从源码编译](#从源码编译)。
+
+将选好的 DEB 和校验文件放进同一个空目录，在该目录打开终端执行以下命令。校验文件包含两份包的摘要，`--ignore-missing` 只检查下载的那一份。升级时使用同一命令。
 
 ```sh
-sha256sum -c SHA256SUMS && sudo apt install ./fcitx5-souxin_*_amd64.deb
+sha256sum --check --ignore-missing SHA256SUMS && sudo apt install ./fcitx5-souxin_*_amd64.deb
 ```
 
-**版本要求**　[v0.2.0 的安装包](https://github.com/turtleizzy/fcitx5-souxin/releases/download/v0.2.0/fcitx5-souxin_0.2.0_amd64.deb) 需要 Fcitx 5 运行库 5.1.25+ 和 libime 1.1.18+。如果 APT 提示这些依赖版本过低，而系统已有 Fcitx 5.1.13+ 和 libime 1.1.13+，可以[从源码编译](#从源码编译)。其他版本的依赖以各自的发布说明和安装包为准。
+安装包不会改动当前输入法组，也不会自动启用云候选。**从 v0.2.0 升级后，只需重启 Fcitx 5，已有配置、词库和学习记录会保留。**
 
 ### 2. 启用搜新拼音
 
@@ -99,6 +106,8 @@ souxin-dict reload
 
 ### 本地组词与忘词
 
+两版都支持组词、简拼召回和 Ctrl + 数字忘词。Ubuntu 24.04 的 Fcitx 缺少候选菜单接口，云标和短语标记显示在候选文字末尾，选词时不会一起上屏。它的 libime 也不支持将上一次上屏的短词作为下一次解码的上下文。Ubuntu 26.04 版支持上述候选菜单和上下文功能。
+
 开启「学习选词和组词」后，在**同一次输入**中分段选定 2 到 16 个汉字，就能记住整词的读音。可以这样试用。
 
 1. 输入 `shijiepingguo`，用左方向键把光标移到 `shijie` 后面。
@@ -144,7 +153,7 @@ systemctl --user enable --now souxin-cloud.socket
 
 ## 从源码编译
 
-需要支持 C++20 的编译器、CMake 3.22+、Fcitx 5.1.13+、libime 1.1.13+ 及对应的简体中文语言模型。已在 Fcitx 5.1.25 和 libime 1.1.18 上验证。以下命令适用于软件源中提供这些版本的 Debian / Ubuntu 系发行版。
+需要支持 C++20 的编译器、CMake 3.22+、Fcitx 5.1.7+、libime 1.1.5+ 及对应的简体中文语言模型。除上表的两种组合外，还在 Fcitx 5.1.25 和 libime 1.1.18 上验证过。以下命令适用于软件源中提供这些版本的 Debian / Ubuntu 系发行版。
 
 ```sh
 sudo apt install git build-essential cmake ninja-build file pkg-config libboost-dev libfcitx5core-dev \
@@ -171,6 +180,6 @@ sudo apt install ./build/deb/fcitx5-souxin_*_"$(dpkg --print-architecture)".deb
 
 ### 发布新版
 
-将形如 `v主版本.次版本.修订号` 的稳定版标签推到 GitHub，例如 `v0.2.1`。[发布工作流](https://github.com/turtleizzy/fcitx5-souxin/actions/workflows/release.yml)使用标签确定 DEB、插件和云客户端的版本，在 Ubuntu 26.04 amd64 上编译，运行离线测试并解包检查插件和两个图形管理器。全部通过后自动创建对应的 GitHub Release，附带 DEB 和 `SHA256SUMS`。
+将形如 `v主版本.次版本.修订号` 的稳定版标签推到 GitHub，例如 `v0.2.1`。[发布工作流](https://github.com/turtleizzy/fcitx5-souxin/actions/workflows/release.yml)使用标签确定 DEB、插件和云客户端的版本，在 Ubuntu 24.04 和 26.04 的 amd64 运行器上分别编译、测试和安装。两个环境都验证插件、图形管理器、配置重载和 GTK 输入后，才会创建 GitHub Release，附上两份 DEB 和一个 `SHA256SUMS`。
 
 普通分支推送不会发布。在 Actions 页面点 **Run workflow** 可以只构建并下载测试产物，不创建 Release。正式发布请使用新标签，避免覆盖旧版本。

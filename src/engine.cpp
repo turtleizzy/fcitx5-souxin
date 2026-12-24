@@ -59,6 +59,15 @@ struct State final : InputContextProperty {
         : ctx(ime), fullWidth(*settings.fullWidth), chinesePunctuation(*settings.punctuation) {
         ctx.setMaxSize(96);
     }
+    void updateContext(const std::string &word = {}) {
+#ifndef SOUXIN_LEGACY_LIBIME
+        if (word.empty()) ctx.clearContextWords();
+        else ctx.setContextWords({word});
+#else
+        // libime 1.1.5 has no cross-composition context.
+        (void)word;
+#endif
+    }
     libime::PinyinContext ctx;
     Punctuation punctuation;
     CloudRequest request;
@@ -106,8 +115,16 @@ public:
     using Callback = std::function<void(InputContext *, Choice, bool)>;
     Candidate(const Choice &choice, Callback choose)
         : CandidateWord(Text(choice.text)), choice_(choice), choose_(std::move(choose)) {
-        if (choice.source == Source::Cloud) setComment(Text("☁"));
-        if (choice.source == Source::Phrase) setComment(Text("短语"));
+        const char *mark = choice.source == Source::Cloud ? "☁" :
+                           choice.source == Source::Phrase ? "短语" : nullptr;
+        if (!mark) return;
+#ifdef SOUXIN_LEGACY_FCITX
+        // Fcitx 5.1.7 lacks candidate comments. Keep the number label and
+        // decorate only the display string, never the committed choice.
+        setText(Text(choice.text + " " + mark));
+#else
+        setComment(Text(mark));
+#endif
     }
     void select(InputContext *ic) const override { pick(ic, true); }
     void pick(InputContext *ic, bool deliberate) const {
@@ -121,7 +138,7 @@ private:
     Callback choose_;
 };
 
-// Both Ctrl+digit and the Fcitx candidate context menu call the same action.
+#ifndef SOUXIN_LEGACY_FCITX
 class ForgetAction final : public ActionableCandidateList {
 public:
     static constexpr int id = 1;
@@ -154,6 +171,7 @@ private:
     const CandidateList &list_;
     Callback callback_;
 };
+#endif
 
 class Engine final : public InputMethodEngineV2 {
 public:
@@ -186,7 +204,7 @@ public:
                 // privacy flags. Drop preedit before Fcitx switches fields.
                 if (!s.ctx.empty()) clear(ic, s);
                 else {
-                    s.ctx.clearContextWords();
+                    s.updateContext();
                     s.punctuation = {};
                 }
             });
@@ -239,7 +257,12 @@ public:
             // Forward both halves of the modifier to the application. Any
             // intervening key event, including another modifier, disarms it.
             if (event.isRelease()) {
+#ifdef SOUXIN_LEGACY_FCITX
+                // Before 5.1.12 there was no global timeout for modifier taps.
+                if (pressed && now(CLOCK_MONOTONIC) - pressed <= 250000) language_.activate(ic);
+#else
                 if (pressed && global.checkModifierOnlyKeyTimeout(pressed)) language_.activate(ic);
+#endif
             } else if (!event.rawKey().states().test(KeyState::Repeat)) {
                 s.shiftPressed = now(CLOCK_MONOTONIC);
             }
@@ -262,12 +285,10 @@ public:
             if (globalShortcut(global, key)) return;
             int index = key.sym() - FcitxKey_1;
             auto list = ic->inputPanel().candidateList();
-            auto *actions = list ? dynamic_cast<ForgetAction *>(list->toActionable()) : nullptr;
-            if (actions && index < list->size() && actions->hasAction(list->candidate(index))) {
-                if (!raw.states().test(KeyState::Repeat))
-                    actions->triggerAction(list->candidate(index), ForgetAction::id);
+            if (!list || index >= list->size()) return;
+            auto *item = dynamic_cast<const Candidate *>(&list->candidate(index));
+            if (item && forget(ic, s, item->choice(), !raw.states().test(KeyState::Repeat)))
                 event.filterAndAccept();
-            }
             return;
         }
         if (modifiers.unset(KeyState::Shift) || key.check(FcitxKey_space, KeyState::Shift)) return;
@@ -276,12 +297,26 @@ public:
     }
 
 private:
+    // Ctrl+digit also works on Fcitx versions without a candidate menu.
+    bool forget(InputContext *ic, State &s, const Choice &item, bool apply) {
+        if (!ic->hasFocus() || !*config_.learning || !allowPersonalData(ic) ||
+            instance_->inputMethod(ic) != "souxin" || !lexicon_.canForget(s.ctx, item))
+            return false;
+        if (apply) {
+            lexicon_.forget(s.ctx, item);
+            render(ic, s, false);
+        }
+        return true;
+    }
+
     void updateHotkeys() {
+#ifndef SOUXIN_LEGACY_FCITX
         const Key left(FcitxKey_Shift_L);
         language_.setHotkey(*config_.shift && !globalShortcut(instance_->globalConfig(), left)
                             ? KeyList{left} : KeyList{});
         width_.setHotkey(*config_.widthKeys);
         punctuation_.setHotkey(*config_.punctuationKeys);
+#endif
     }
 
     std::string modeText(InputContext *ic) const {
@@ -297,13 +332,18 @@ private:
         s.*flag = !(s.*flag);
         s.punctuation = {};
         if (flag == &State::english) {
-            s.ctx.clearContextWords();
+            s.updateContext();
             if (!s.ctx.empty()) commit(ic, s, s.ctx.selectedSentence() +
                 s.ctx.userInput().substr(s.ctx.selectedLength()));
         }
         ic->updateUserInterface(UserInterfaceComponent::StatusArea);
-        if (s.ctx.empty() && instance_->globalConfig().showInputMethodInformation())
+        if (s.ctx.empty() && instance_->globalConfig().showInputMethodInformation()) {
+#ifdef SOUXIN_LEGACY_FCITX
+            instance_->showInputMethodInformation(ic);
+#else
             instance_->showCustomInputMethodInformation(ic, modeText(ic));
+#endif
+        }
     }
 
     void reconfigure(auto apply) {
@@ -339,7 +379,7 @@ private:
     void clear(InputContext *ic, State &s) {
         s.shiftPressed = 0;
         s.ctx.clear();
-        s.ctx.clearContextWords();
+        s.updateContext();
         s.punctuation = {};
         render(ic, s);
     }
@@ -365,9 +405,9 @@ private:
                     return;
                 }
                 if (learn && choice.source == Source::Local && text->size() <= 36)
-                    state.ctx.setContextWords({*text});
+                    state.updateContext(*text);
                 else
-                    state.ctx.clearContextWords();
+                    state.updateContext();
                 commit(ic, state, *text);
             });
     }
@@ -424,6 +464,18 @@ private:
             else
                 panel.setPreedit(preedit);
             auto choices = lexicon_.choices(s.ctx, allowPersonalData(ic));
+#ifdef SOUXIN_LEGACY_LIBIME
+            // libime 1.1.5 can rank 天气 above 天 at tian|qi. Prefer matches
+            // ending by the cursor, retaining their original selection indices.
+            if (s.ctx.cursor() > s.ctx.selectedLength() && s.ctx.cursor() < s.ctx.size()) {
+                const auto &local = s.ctx.candidatesToCursor();
+                auto end = s.ctx.cursor() - s.ctx.selectedLength();
+                std::stable_partition(choices.begin(), choices.end(), [&](const Choice &item) {
+                    return item.source == Source::Local &&
+                           local[item.index].sentence().back()->to()->index() <= end;
+                });
+            }
+#endif
             if (!choices.empty()) {
                 auto list = std::make_unique<CommonCandidateList>();
                 list->setPageSize(*config_.pageSize);
@@ -431,22 +483,17 @@ private:
                 list->setCursorPositionAfterPaging(CursorPositionAfterPaging::ResetToFirst);
                 for (const auto &choice : choices) list->append(makeCandidate(ic, s, choice));
                 list->setGlobalCursorIndex(0);
+#ifndef SOUXIN_LEGACY_FCITX
                 if (*config_.learning && allowPersonalData(ic)) {
                     list->setActionableImpl(std::make_unique<ForgetAction>(*list,
                         [this, owner = ic->watch(), rev = s.revision](const Choice &item, bool apply) {
                             auto *ic = owner.get();
-                            if (!ic || !ic->hasFocus() || !*config_.learning ||
-                                !allowPersonalData(ic) || instance_->inputMethod(ic) != "souxin")
-                                return false;
+                            if (!ic) return false;
                             auto &s = *ic->propertyFor(&factory_);
-                            if (s.revision != rev || !lexicon_.canForget(s.ctx, item)) return false;
-                            if (apply) {
-                                lexicon_.forget(s.ctx, item);
-                                render(ic, s, false);
-                            }
-                            return true;
+                            return s.revision == rev && forget(ic, s, item, apply);
                         }));
                 }
+#endif
                 panel.setCandidateList(std::move(list));
                 // A slower network response must not displace an exact
                 // dictionary match that we deliberately reserved at #2.
@@ -515,7 +562,7 @@ private:
                 auto raw = ctx.selectedSentence() + ctx.userInput().substr(ctx.selectedLength());
                 raw.insert(ctx.selectedSentence().size() + ctx.cursor() - ctx.selectedLength(),
                            1, static_cast<char>(ch));
-                ctx.clearContextWords();
+                s.updateContext();
                 commit(ic, s, raw);
                 return true;
             }
@@ -533,7 +580,7 @@ private:
             case FcitxKey_Escape: clear(ic, s); return true;
             case FcitxKey_Return: case FcitxKey_KP_Enter: {
                 std::string raw = ctx.selectedSentence() + ctx.userInput().substr(ctx.selectedLength());
-                ctx.clearContextWords();
+                s.updateContext();
                 commit(ic, s, raw);
                 return true;
             }
@@ -567,12 +614,12 @@ private:
         if (ch >= 0x20 && ch <= 0x7e)
             return punctuation(ic, s, static_cast<char>(ch), false);
         s.punctuation.afterDigit = false;
-        ctx.clearContextWords();
+        s.updateContext();
         return false;
     }
 
     bool punctuation(InputContext *ic, State &s, char ch, bool force) {
-        s.ctx.clearContextWords();
+        s.updateContext();
         auto output = s.punctuation.convert(ch, lexicon_.mappings, !s.english && s.chinesePunctuation,
                                             *config_.decimal, s.fullWidth);
         s.punctuation.afterDigit = ch >= '0' && ch <= '9';
@@ -608,4 +655,8 @@ public:
 };
 } // namespace souxin
 
+#ifdef FCITX_ADDON_FACTORY_V2_BACKWARDS
 FCITX_ADDON_FACTORY_V2_BACKWARDS(souxin, souxin::Factory)
+#else
+FCITX_ADDON_FACTORY(souxin::Factory)
+#endif
