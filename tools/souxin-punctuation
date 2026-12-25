@@ -102,6 +102,7 @@ def reload_engine():
 
 def editor(Gtk, doc):
     window = Gtk.Window(title="搜新拼音 · 标点符号管理")
+    window.set_icon_name("fcitx-souxin")
     window.set_default_size(570, 530)
     window.set_titlebar(Gtk.HeaderBar(title="搜新拼音 · 标点符号管理", show_close_button=True))
     layout = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin=16)

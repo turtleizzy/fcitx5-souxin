@@ -13,7 +13,7 @@ if(NOT DEFINED SOUXIN_VERSION AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git")
     endif()
 endif()
 if(NOT DEFINED SOUXIN_VERSION)
-    set(SOUXIN_VERSION 0.3.0)
+    set(SOUXIN_VERSION 0.3.1)
 endif()
 if(NOT SOUXIN_VERSION MATCHES "^[0-9]+[.][0-9]+[.][0-9]+$")
     message(FATAL_ERROR "Expected SOUXIN_VERSION in MAJOR.MINOR.PATCH format")
@@ -64,6 +64,15 @@ foreach(folder addon inputmethod)
     install(FILES "${CMAKE_CURRENT_BINARY_DIR}/share/fcitx5/${folder}/souxin.conf"
             DESTINATION "${CMAKE_INSTALL_DATADIR}/fcitx5/${folder}")
 endforeach()
+# The 16px PNG uses data/icons/fcitx-souxin-16.svg for wider stroke spacing.
+# Provide the same theme tree to local test sessions and packaged desktops.
+foreach(size 16 22 24 32 48)
+    set(icon icons/hicolor/${size}x${size}/apps/fcitx-souxin.png)
+    configure_file(data/${icon} share/${icon} COPYONLY)
+endforeach()
+set(icon icons/hicolor/scalable/apps/fcitx-souxin.svg)
+configure_file(data/${icon} share/${icon} COPYONLY)
+install(DIRECTORY data/icons/hicolor DESTINATION "${CMAKE_INSTALL_DATADIR}/icons")
 configure_file(tools/souxin-cloud souxin-cloud @ONLY)
 install(PROGRAMS tools/souxin-dict "${CMAKE_CURRENT_BINARY_DIR}/souxin-cloud"
         tools/souxin-punctuation tools/souxin-dict-gui
@@ -77,6 +86,8 @@ install(FILES examples/words.tsv examples/punctuation.tsv examples/phrases.tsv
 install(FILES examples/systemd/souxin-weekly.service examples/systemd/souxin-weekly.timer
         DESTINATION "${CMAKE_INSTALL_DATADIR}/doc/fcitx5-souxin/examples/systemd")
 install(FILES README.md DESTINATION "${CMAKE_INSTALL_DATADIR}/doc/fcitx5-souxin")
+install(FILES data/icons/hicolor/24x24/apps/fcitx-souxin.png
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/doc/fcitx5-souxin/data/icons/hicolor/24x24/apps")
 install(FILES tests/everyday.tsv DESTINATION "${CMAKE_INSTALL_DATADIR}/doc/fcitx5-souxin/tests")
 install(FILES docs/cloud.md docs/dictionaries.md docs/evaluation.md
         DESTINATION "${CMAKE_INSTALL_DATADIR}/doc/fcitx5-souxin/docs")

@@ -21,15 +21,17 @@
 sha256sum --check --ignore-missing SHA256SUMS && sudo apt install ./fcitx5-souxin_*_amd64.deb
 ```
 
-安装包不会改动当前输入法组，也不会自动启用云候选。**从 0.2.x 升级到 0.3.0 后，重启 Fcitx 5 即可使用已有配置、词库和学习记录。** 旧版不识别新版的选词记录。若要保留降级选项，请在升级前退出 Fcitx 并[备份学习数据](#数据与卸载)。
+安装包不会改动当前输入法组，也不会自动启用云候选。**从 0.3.0 升级到 0.3.1，重启 Fcitx 5 即可使用新图标，配置、词库和学习记录保持不变。** 从 0.2.x 升级也会沿用已有数据，但 0.2.x 无法读取 0.3.x 保存的选词记录。若要保留降级选项，请在升级前退出 Fcitx 并[备份学习数据](#数据与卸载)。
 
 ### 2. 启用搜新拼音
+
+![搜新拼音图标](data/icons/hicolor/24x24/apps/fcitx-souxin.png) 在输入法列表里，青绿底、白色「新」字的图标代表搜新拼音。托盘使用图标时，中文模式显示「新」，英文模式显示键盘。
 
 1. 完成当前输入，从托盘菜单重启 Fcitx 5。**如果没有「重启」选项，请保存工作，注销桌面后重新登录。** 首次安装 Fcitx 5 时，先将它设为桌面输入法框架再重新登录。
 2. 打开「Fcitx 5 配置」，在右侧搜索「搜新拼音」或 `Souxin Pinyin`，选中后点向左的箭头，按「应用」。找不到时取消勾选「仅显示当前语言」。
 3. 在普通文本框切换到搜新拼音，输入 `nihao`，按空格选中“你好”，再按逗号，应得到“你好，”。轻按左 Shift 切换中英文。
 
-**升级后仍看到旧配置页？** 在由 Cinnamon 管理 Fcitx 5 的 Wayland 会话中，`fcitx5 -rd` 可能无法替换运行中的进程，`souxin-dict reload` 也只会重载配置和词库。注销并重新登录后，再打开搜新拼音的配置页。0.3.0 应能看到「选词偏好半衰期（天）」。
+**升级后仍看到旧图标或旧配置页？** 在由 Cinnamon 管理 Fcitx 5 的 Wayland 会话中，`fcitx5 -rd` 可能无法替换运行中的进程，`souxin-dict reload` 也只会重载配置和词库。注销并重新登录后，再打开搜新拼音的配置页。自 0.3.0 起，配置页中应能看到「选词偏好半衰期（天）」。
 
 下图演示导入[示例词库](examples/words.tsv)后输入 `souxinpinyin` 的效果。下划线标出正在输入的拼音，空格选中首项“搜新拼音”。
 
@@ -59,7 +61,7 @@ sha256sum --check --ignore-missing SHA256SUMS && sudo apt install ./fcitx5-souxi
 
 ### 上下文与选词偏好
 
-0.3.0 在 Ubuntu 24.04 和 26.04 都支持按前文学习。默认开启「学习选词和组词」，无需联网。
+从 0.3.0 起，搜新在 Ubuntu 24.04 和 26.04 都支持按前文学习。默认开启「学习选词和组词」，无需联网。
 
 1. 输入 `wangye`，先让“网页”上屏，再输入 `lianjie`，用数字键或鼠标选“链接”。
 2. 输入逗号断开前文。先让“数据库”上屏，再输入 `lianjie`，选“连接”。
@@ -200,6 +202,6 @@ sudo apt install ./build/deb/fcitx5-souxin_*_"$(dpkg --print-architecture)".deb
 
 ### 发布新版
 
-将形如 `v主版本.次版本.修订号` 的稳定版标签推到 GitHub，例如 `v0.3.0`。[发布工作流](https://github.com/turtleizzy/fcitx5-souxin/actions/workflows/release.yml)使用标签确定 DEB、插件和云客户端的版本，在 Ubuntu 24.04 和 26.04 的 amd64 运行器上分别编译、测试和安装。两个环境都验证插件、图形管理器、配置重载和 GTK 输入后，才会创建 GitHub Release，附上两份 DEB 和一个 `SHA256SUMS`。
+将形如 `v主版本.次版本.修订号` 的稳定版标签推到 GitHub，例如 `v0.3.1`。[发布工作流](https://github.com/turtleizzy/fcitx5-souxin/actions/workflows/release.yml)使用标签确定 DEB、插件和云客户端的版本，在 Ubuntu 24.04 和 26.04 的 amd64 运行器上分别编译、测试和安装。两个环境都验证插件、图形管理器、配置重载和 GTK 输入后，才会创建 GitHub Release，附上两份 DEB 和一个 `SHA256SUMS`。
 
 普通分支推送不会发布。在 Actions 页面点 **Run workflow** 可以只构建并下载测试产物，不创建 Release。正式发布请使用新标签，避免覆盖旧版本。

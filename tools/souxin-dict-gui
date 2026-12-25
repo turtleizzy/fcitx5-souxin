@@ -211,6 +211,7 @@ class Manager:
         self.busy = False
         self.files, self.words = {}, {}
         self.window = Gtk.ApplicationWindow(application=application, title="搜新拼音 · 词库管理")
+        self.window.set_icon_name("fcitx-souxin")
         self.window.set_default_size(790, 530)
         self.window.connect("delete-event", lambda *_: self.busy)
         header = Gtk.HeaderBar(title="搜新拼音 · 词库管理", show_close_button=True)

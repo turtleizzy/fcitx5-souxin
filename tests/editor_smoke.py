@@ -21,6 +21,13 @@ def exercise():
     if root != Path.home() or root != Path.cwd() or not Path(os.environ["XAUTHORITY"]).is_relative_to(root):
         raise RuntimeError("missing isolated test directory")
     tools = Path(os.environ["SOUXIN_EDITORS"])
+    if tools.parent == root / "stage/usr":
+        theme = Gtk.IconTheme.get_default()
+        for size in (16, 22, 24, 32, 48):
+            icon = theme.lookup_icon("fcitx-souxin", size, Gtk.IconLookupFlags.NO_SVG)
+            assert icon and Path(icon.get_filename()).is_relative_to(tools.parent / "share/icons")
+            pixbuf = icon.load_icon()
+            assert pixbuf.get_width() == pixbuf.get_height() == size
     snapshots = os.environ.get("SOUXIN_SCREENSHOTS")
     if snapshots:
         # Keep hover tooltips outside the editor windows on the private display.
@@ -54,6 +61,7 @@ def exercise():
     store = dictionary["Store"]()
     with patch.object(store, "reload", return_value="词库已更新。"):
         gui = manager(app, store)
+        assert gui.window.get_icon_name() == "fcitx-souxin"
         wait_for(lambda: not gui.busy)
         assert gui.spelling.get_property("im-module") == "gtk-im-context-simple"
         for name, code in [("搜新拼音", "sou xin pin yin"), ("城市漫步", "cheng shi man bu"),
@@ -81,6 +89,7 @@ def exercise():
     punctuation = runpy.run_path(str(tools / "souxin-punctuation"))
     doc = punctuation["Document"](punctuation["user_path"]())
     window, fields, apply = punctuation["editor"](Gtk, doc)
+    assert window.get_icon_name() == "fcitx-souxin"
     window.show_all()
     assert fields[","][0].get_property("im-module") == "gtk-im-context-simple"
     fields['"'][0].set_text("『")
@@ -114,6 +123,8 @@ def main():
                    XDG_DATA_HOME=str(home / "data"), XDG_CACHE_HOME=str(home / "cache"),
                    GTK_IM_MODULE="gtk-im-context-simple", GDK_BACKEND="x11", GSETTINGS_BACKEND="memory",
                    NO_AT_BRIDGE="1", DBUS_SESSION_BUS_ADDRESS=f"unix:path={home}/unused")
+        if args.deb:
+            env["XDG_DATA_DIRS"] = f"{tools.parent}/share:/usr/share"
         if args.screenshots:
             args.screenshots.mkdir(parents=True, exist_ok=True)
             env["SOUXIN_SCREENSHOTS"] = str(args.screenshots.resolve())

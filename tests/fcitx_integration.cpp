@@ -14,6 +14,7 @@
 #include <fcitx/globalconfig.h>
 #include <fcitx/inputcontext.h>
 #include <fcitx/inputmethodengine.h>
+#include <fcitx/inputmethodentry.h>
 #include <fcitx/inputpanel.h>
 #include <fcitx/instance.h>
 #include <fcitx/statusarea.h>
@@ -275,6 +276,13 @@ void testModes(Instance &instance, Client &client) {
     auto *punctuation = action("souxin-punctuation");
     auto english = [&] { return language->isChecked(&client); };
     auto *engine = instance.inputMethodEngine(&client);
+    auto checkIcon = [&](const std::string &expected) {
+        require(instance.inputMethodEntry(&client)->icon() == "fcitx-souxin",
+                "input method list lost the Souxin icon");
+        require(instance.inputMethodIcon(&client) == expected && language->icon(&client) == expected,
+                "wrong status icon for language mode");
+    };
+    checkIcon("fcitx-souxin");
     require(!english() && !width->isChecked(&client) && punctuation->isChecked(&client),
             "unexpected default modes");
 
@@ -294,12 +302,14 @@ void testModes(Instance &instance, Client &client) {
     require(english() && language->shortText(&client) == "英文" &&
             engine->subModeLabel(*instance.inputMethodEntry(&client), client) == "英",
             "bare left Shift did not switch language");
+    checkIcon("input-keyboard");
     for (auto key : {FcitxKey_e, FcitxKey_comma, FcitxKey_space, FcitxKey_Return})
         require(!client.send(key), "English input did not pass through");
     client.expectCommit("");
     client.expectIdle();
     language->activate(&client);
     require(!english(), "language status action had no effect");
+    checkIcon("fcitx-souxin");
 
     client.type("tianqi");
     require(client.send(FcitxKey_period, KeyState::Ctrl), "missing punctuation shortcut");

@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <title>搜新拼音</title>
+  <defs>
+    <linearGradient id="jade" x1="10%" y1="0%" x2="85%" y2="100%">
+      <stop stop-color="#05b89d"/>
+      <stop offset=".55" stop-color="#008d86"/>
+      <stop offset="1" stop-color="#006478"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#jade)" d="M32 1C56 1 63 8 63 32S56 63 32 63 1 56 1 32 8 1 32 1Z"/>
+  <path fill="#ffdb69" d="M15 8h7l3.5 6h-7z"/>
+  <g fill="#fff">
+    <path d="M10 16h22v5H10zM12 20h5l2 7h-5zM25 20h5l-2 7h-5zM8 26h25v5H8z"/>
+    <path d="M9 35h23v5H9zM18 30h6v19q0 5-5 5h-3l-1-5h3z"/>
+    <path d="M12 41l4.5 1.5-5 9L7 49zM29 41l3.5 6-4 2.5-3-7z"/>
+    <path d="M37 15q9-1.5 15-5l4 5q-7 4-13 5v7h13v6h-3v21h-6V33h-4q0 14-7 22l-5-3q6-7 6-22z"/>
+  </g>
+</svg>

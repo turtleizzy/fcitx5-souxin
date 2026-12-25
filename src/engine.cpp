@@ -655,7 +655,7 @@ private:
     Lexicon lexicon_;
     bool pendingReload_ = false;
     FactoryFor<State> factory_;
-    ModeAction language_{&State::english, "中文", "英文", "fcitx-pinyin", "input-keyboard"};
+    ModeAction language_{&State::english, "中文", "英文", "fcitx-souxin", "input-keyboard"};
     ModeAction width_{&State::fullWidth, "半角", "全角",
                       "fcitx-fullwidth-inactive", "fcitx-fullwidth-active"};
     ModeAction punctuation_{&State::chinesePunctuation, "英文标点", "中文标点",
